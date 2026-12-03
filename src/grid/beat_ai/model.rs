@@ -19,9 +19,9 @@ pub const BORDER: usize = 6;
 /// New frames per full window.
 const STEP: usize = WINDOW - 2 * BORDER;
 /// File name of the default model (fine-tuned Beat This! final0, WiSE-FT alpha=0.75 on 949 tracks).
-pub const MODEL_FILE: &str = "beat_this_ft.onnx";
-/// Fallback model when the fine-tuned file is absent (base CPJKU Beat This! final0).
-pub const FALLBACK_MODEL_FILE: &str = "beat_this_final0.onnx";
+pub const MODEL_FILE: &str = "beat_this_ft949_wise75.onnx";
+/// Fallback model filenames checked when the default file is absent.
+pub const FALLBACK_MODEL_FILES: &[&str] = &["beat_this_ft.onnx", "beat_this_final0.onnx"];
 
 /// Per-frame logits for the whole track.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -31,8 +31,9 @@ pub struct Logits {
 }
 
 /// Where to look for the model: `BEAT_DETECT_MODEL` (or `RUSTDJ_BEAT_MODEL`), then
-/// `models/beat_this_ft.onnx` (falling back to `models/beat_this_final0.onnx`) next to the
-/// executable and its parents, then `models/` under the working directory.
+/// `models/beat_this_ft949_wise75.onnx` (falling back to `beat_this_ft.onnx` /
+/// `beat_this_final0.onnx`) next to the executable and its parents, then `models/` under the
+/// working directory.
 pub fn find_model() -> Option<PathBuf> {
     for var in ["BEAT_DETECT_MODEL", "RUSTDJ_BEAT_MODEL"] {
         if let Some(path) = std::env::var_os(var).map(PathBuf::from)
@@ -48,8 +49,8 @@ pub fn find_model() -> Option<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         dirs.push(cwd);
     }
-    [MODEL_FILE, FALLBACK_MODEL_FILE]
-        .into_iter()
+    std::iter::once(MODEL_FILE)
+        .chain(FALLBACK_MODEL_FILES.iter().copied())
         .find_map(|file| dirs.iter().map(|d| d.join("models").join(file)).find(|p| p.is_file()))
 }
 

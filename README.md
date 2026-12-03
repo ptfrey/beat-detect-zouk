@@ -7,7 +7,7 @@ Works on **macOS (Apple Silicon & Intel)**, **Windows**, and **Linux**.
 ## What's inside
 
 - **`src/`** — Pure-Rust audio decoding (`symphonia`), 128-band log-mel spectrogram (`rustfft`), windowed Beat This! ONNX inference (`ort`), madmom-style DBN beat tracker, and steady/variable beatgrid + downbeat post-processing with confidence/doubt reporting.
-- **`models/beat_this_ft.onnx`** — Fine-tuned Beat This! ONNX model (WiSE-FT, 949 tracks).
+- **`models/beat_this_ft949_wise75.onnx`** — Fine-tuned Beat This! ONNX model (WiSE-FT alpha=0.75, 949 tracks).
 - **`web/`** — Interactive waveform & beatgrid review UI (`index.html` + zero-dependency Python 3 `server.py`) with playback, metronome, grid shifting, kick marking, CSV export, and automatic persistence to `web/marks.json`.
 
 ### Hardware acceleration
@@ -43,7 +43,7 @@ You can pass any mix of individual audio files (`.mp3`, `.flac`, `.wav`, `.m4a`,
 
 #### CLI options
 - `-o, --out <PATH>` — Output JSON path (default: `web/grids.json`)
-- `-m, --model <PATH>` — Custom `.onnx` model path (default: auto-discovers `models/beat_this_ft.onnx` or `BEAT_DETECT_MODEL`)
+- `-m, --model <PATH>` — Custom `.onnx` model path (default: auto-discovers `models/beat_this_ft949_wise75.onnx` or `BEAT_DETECT_MODEL`)
 - `--cpu` — Force CPU inference
 - `--stems` / `--no-stems` — Optionally check VirtualDJ `.vdjstems` kick stems when present next to a track (off by default)
 

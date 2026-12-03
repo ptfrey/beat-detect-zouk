@@ -18,7 +18,7 @@ fn usage() {
         "Usage: beat-detect [OPTIONS] <audio-file-or-dir>...\n\n\
          Options:\n  \
            -o, --out <PATH>     Output JSON file (default: web/grids.json)\n  \
-           -m, --model <PATH>   Path to ONNX beat model (default: auto-discover models/beat_this_ft.onnx)\n  \
+           -m, --model <PATH>   Path to ONNX beat model (default: auto-discover models/beat_this_ft949_wise75.onnx)\n  \
                --cpu            Force CPU inference (skip DirectML / CoreML)\n  \
                --stems          Use VirtualDJ .vdjstems kick stem when present next to a track\n  \
                --no-stems       Ignore .vdjstems files (default)\n  \

@@ -1,0 +1,247 @@
+//! Log-mel front end of the beat network, the same spectrogram VirtualDJ's `CAnalyzeBeatAIWorker` feeds it and
+//! Beat This! was trained on: mono at 22 050 Hz, 1024-point Hann STFT with hop 441 (50 frames/s) centred with
+//! reflect padding, magnitude divided by sqrt(1024), 128 Slaney mel bands over 30..11 000 Hz (unnormalised
+//! triangles), then `ln(1 + 1000 x)`.
+
+use rustfft::FftPlanner;
+use rustfft::num_complex::Complex;
+use std::f64::consts::PI;
+
+pub const SAMPLE_RATE: u32 = 22_050;
+pub const N_FFT: usize = 1024;
+pub const HOP: usize = 441;
+pub const N_MELS: usize = 128;
+/// Spectrogram frames per second (22 050 / 441).
+pub const FPS: f64 = 50.0;
+const N_BINS: usize = N_FFT / 2 + 1;
+const F_MIN: f64 = 30.0;
+const F_MAX: f64 = 11_000.0;
+const LOG_MULTIPLIER: f32 = 1000.0;
+
+/// Log-mel spectrogram of interleaved stereo `samples` at `sample_rate`: `frames * N_MELS` values, frame-major.
+pub fn log_mel(samples: &[f32], sample_rate: u32) -> Vec<f32> {
+    spectrogram(&decimate(samples, sample_rate))
+}
+
+/// [`log_mel`] of samples that are already mono (one stem, say).
+pub fn log_mel_mono(samples: &[f32], sample_rate: u32) -> Vec<f32> {
+    spectrogram(&decimate_mono(samples, sample_rate))
+}
+
+/// Mono at 22 050 Hz the way `beatgrid_worker_process_audio_block` makes it, without a band-limiting filter:
+/// 44 100 Hz averages each pair of stereo frames, any other rate takes the frame at floor(n * rate / 22 050).
+pub fn decimate(samples: &[f32], sample_rate: u32) -> Vec<f32> {
+    resample(samples.len() / 2, sample_rate, |i| 0.5 * (samples[2 * i] + samples[2 * i + 1]))
+}
+
+/// [`decimate`] for samples that are already mono.
+pub fn decimate_mono(samples: &[f32], sample_rate: u32) -> Vec<f32> {
+    resample(samples.len(), sample_rate, |i| samples[i])
+}
+
+/// The rate change of [`decimate`], over `frames` mono frames read through `mono`.
+fn resample(frames: usize, sample_rate: u32, mono: impl Fn(usize) -> f32) -> Vec<f32> {
+    match sample_rate {
+        SAMPLE_RATE => (0..frames).map(mono).collect(),
+        44_100 => (0..frames / 2).map(|n| 0.5 * (mono(2 * n) + mono(2 * n + 1))).collect(),
+        0 => Vec::new(),
+        rate => {
+            let out = (frames as u64 * SAMPLE_RATE as u64 / rate as u64) as usize;
+            (0..out).map(|n| mono((n as u64 * rate as u64 / SAMPLE_RATE as u64) as usize)).collect()
+        }
+    }
+}
+
+/// Low-band level per frame of a [`log_mel`] spectrogram: the mean of its 10 lowest mel bands (about 30-200 Hz,
+/// where kick and bass sit). RustDJ's own addition, used to tell the main beats from the in-between ones.
+pub fn low_band(spect: &[f32]) -> Vec<f32> {
+    spect.as_chunks::<N_MELS>().0.iter().map(|frame| frame[..10].iter().sum::<f32>() / 10.0).collect()
+}
+
+/// Number of spectrogram frames for `len` samples at 22 050 Hz (centred STFT).
+pub fn frame_count(len: usize) -> usize {
+    if len == 0 { 0 } else { 1 + len / HOP }
+}
+
+/// Slaney mel scale: linear below 1 kHz, logarithmic above.
+fn hz_to_mel(f: f64) -> f64 {
+    if f < 1000.0 { 3.0 * f / 200.0 } else { 15.0 + 27.0 * (f / 1000.0).ln() / 6.4f64.ln() }
+}
+
+fn mel_to_hz(m: f64) -> f64 {
+    if m < 15.0 { 200.0 * m / 3.0 } else { 1000.0 * ((m - 15.0) * 6.4f64.ln() / 27.0).exp() }
+}
+
+/// The filters as each band's nonzero span: (first bin, weights from there). Summing only the span gives the very
+/// same energies as the full rows (the skipped terms are exact zeros) at a fraction of the work.
+fn sparse_filters() -> Vec<(usize, Vec<f32>)> {
+    let filters = mel_filters();
+    let (rows, _) = filters.as_chunks::<N_BINS>();
+    rows.iter()
+        .map(|row| {
+            let first = row.iter().position(|&w| w > 0.0).unwrap_or(0);
+            let end = row.iter().rposition(|&w| w > 0.0).map_or(first, |last| last + 1);
+            (first, row[first..end].to_vec())
+        })
+        .collect()
+}
+
+/// Triangular filters, `N_MELS` rows of `N_BINS` weights (torchaudio `melscale_fbanks`, norm None, Slaney scale).
+fn mel_filters() -> Vec<f32> {
+    let m_min = hz_to_mel(F_MIN);
+    let m_max = hz_to_mel(F_MAX);
+    let points: Vec<f64> = (0..N_MELS + 2)
+        .map(|i| mel_to_hz(m_min + (m_max - m_min) * i as f64 / (N_MELS + 1) as f64))
+        .collect();
+    let mut fb = vec![0.0f32; N_MELS * N_BINS];
+    for b in 0..N_BINS {
+        let f = b as f64 * (SAMPLE_RATE as f64 / 2.0) / (N_BINS - 1) as f64;
+        for m in 0..N_MELS {
+            let down = (f - points[m]) / (points[m + 1] - points[m]);
+            let up = (points[m + 2] - f) / (points[m + 2] - points[m + 1]);
+            fb[m * N_BINS + b] = down.min(up).max(0.0) as f32;
+        }
+    }
+    fb
+}
+
+/// Log-mel spectrogram of mono `audio` at 22 050 Hz.
+pub fn spectrogram(audio: &[f32]) -> Vec<f32> {
+    let frames = frame_count(audio.len());
+    if frames == 0 {
+        return Vec::new();
+    }
+    // Periodic Hann window, scaled by 1 / sqrt(N_FFT) (torchaudio normalized="frame_length"; VirtualDJ's
+    // 1 / (sqrt(1024) * 65536) on 16-bit samples).
+    let scale = 1.0 / (N_FFT as f64).sqrt();
+    let window: Vec<f32> =
+        (0..N_FFT).map(|n| ((0.5 - 0.5 * (2.0 * PI * n as f64 / N_FFT as f64).cos()) * scale) as f32).collect();
+    let filters = sparse_filters();
+    let fft = FftPlanner::<f32>::new().plan_fft_forward(N_FFT);
+    let pad = N_FFT / 2;
+    let len = audio.len() as isize;
+    // Reflect padding (no edge repeat), as torch.stft(center=True, pad_mode="reflect").
+    let sample = |i: isize| -> f32 {
+        let mut j = i;
+        if len == 1 {
+            return audio[0];
+        }
+        while j < 0 || j >= len {
+            if j < 0 {
+                j = -j;
+            }
+            if j >= len {
+                j = 2 * (len - 1) - j;
+            }
+        }
+        audio[j as usize]
+    };
+    let mut buf = vec![Complex::new(0.0f32, 0.0); N_FFT];
+    let mut mag = vec![0.0f32; N_BINS];
+    let mut out = vec![0.0f32; frames * N_MELS];
+    for f in 0..frames {
+        let start = (f * HOP) as isize - pad as isize;
+        for (n, slot) in buf.iter_mut().enumerate() {
+            *slot = Complex::new(sample(start + n as isize) * window[n], 0.0);
+        }
+        fft.process(&mut buf);
+        for (m, c) in mag.iter_mut().zip(&buf) {
+            *m = c.norm();
+        }
+        let row = &mut out[f * N_MELS..(f + 1) * N_MELS];
+        for (value, (first, weights)) in row.iter_mut().zip(&filters) {
+            let energy: f32 = weights.iter().zip(&mag[*first..]).map(|(w, x)| w * x).sum();
+            *value = (LOG_MULTIPLIER * energy).ln_1p();
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_counts_follow_the_centred_stft() {
+        assert_eq!(frame_count(0), 0);
+        assert_eq!(frame_count(1), 1);
+        assert_eq!(frame_count(441), 2);
+        assert_eq!(spectrogram(&vec![0.0; 22_050]).len(), 51 * N_MELS);
+    }
+
+    #[test]
+    fn decimation_follows_virtualdj() {
+        // stereo frames (l, r) = (n, -n / 2): mono = n / 4
+        let stereo: Vec<f32> = (0..8).flat_map(|n| [n as f32, -(n as f32) / 2.0]).collect();
+        assert_eq!(decimate(&stereo, 22_050), vec![0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75]);
+        // 44.1 kHz: mean of each pair of frames
+        assert_eq!(decimate(&stereo, 44_100), vec![0.125, 0.625, 1.125, 1.625]);
+        // 48 kHz: frame floor(n * 48000 / 22050), no filtering
+        assert_eq!(decimate(&stereo, 48_000), vec![0.0, 0.5, 1.0]);
+        assert!(decimate(&stereo, 0).is_empty());
+    }
+
+    #[test]
+    fn mono_decimation_matches_the_stereo_one() {
+        // A stem arrives as mono (l + r) / 2; decimating it must give the very values the stereo path gives.
+        let stereo: Vec<f32> = (0..1000).flat_map(|n| [(n as f32 * 0.37).sin(), (n as f32 * 0.11).cos()]).collect();
+        let mono: Vec<f32> = stereo.chunks(2).map(|f| 0.5 * (f[0] + f[1])).collect();
+        for rate in [22_050, 44_100, 48_000, 0] {
+            assert_eq!(decimate_mono(&mono, rate), decimate(&stereo, rate), "{rate} Hz");
+        }
+    }
+
+    /// Reference values from Beat This!'s `LogMelSpect` (torchaudio) for the same 2 s test signal.
+    #[test]
+    fn matches_the_torchaudio_reference() {
+        let n = 44_100;
+        let mut x: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = i as f64 / 22_050.0;
+                0.3 * (2.0 * PI * 220.0 * t).sin() + 0.1 * (2.0 * PI * 3000.0 * t).sin()
+            })
+            .collect();
+        for k in (0..n).step_by(11_025) {
+            for j in 0..200.min(n - k) {
+                x[k + j] += 0.5 * (-(j as f64) / 30.0).exp();
+            }
+        }
+        let x: Vec<f32> = x.iter().map(|v| *v as f32).collect();
+        let s = spectrogram(&x);
+        assert_eq!(s.len(), 101 * N_MELS);
+        let expected = [
+            (0, [7.14206, 5.42306, 2.11992, 6.1508, 3.00293]),
+            (10, [0.70371, 2.24735, 0.01237, 3.09393, 0.00034]),
+            (50, [6.20515, 5.29193, 4.18431, 4.36017, 4.65582]),
+            (100, [5.93425, 5.89571, 2.37019, 5.73481, 2.84071]),
+        ];
+        for (frame, values) in expected {
+            for (m, want) in [0, 10, 40, 80, 127].into_iter().zip(values) {
+                let got = s[frame * N_MELS + m];
+                assert!((got - want).abs() < 2e-3, "frame {frame} mel {m}: {got} vs {want}");
+            }
+        }
+        let sum: f32 = s.iter().sum();
+        assert!((sum - 10_622.739).abs() < 1.0, "sum {sum}");
+    }
+
+    #[test]
+    fn sparse_filters_sum_like_the_full_rows() {
+        let dense = mel_filters();
+        let mag: Vec<f32> = (0..N_BINS).map(|b| ((b * 7919) % 1000) as f32 / 37.0).collect();
+        for (m, (first, weights)) in sparse_filters().iter().enumerate() {
+            assert!(!weights.is_empty(), "band {m} is empty");
+            let full: f32 = dense[m * N_BINS..(m + 1) * N_BINS].iter().zip(&mag).map(|(w, x)| w * x).sum();
+            let span: f32 = weights.iter().zip(&mag[*first..]).map(|(w, x)| w * x).sum();
+            assert_eq!(full.to_bits(), span.to_bits(), "band {m}: {full} vs {span}");
+        }
+    }
+
+    #[test]
+    fn slaney_mel_scale_round_trips() {
+        for f in [30.0, 500.0, 999.0, 1000.0, 4000.0, 11_000.0] {
+            assert!((mel_to_hz(hz_to_mel(f)) - f).abs() < 1e-6 * f);
+        }
+        assert!((hz_to_mel(1000.0) - 15.0).abs() < 1e-12);
+    }
+}

@@ -1,0 +1,809 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Grid Check</title>
+<style>
+  :root {
+    --bg: #14161a; --panel: #1c1f25; --line: #2c3039; --text: #e6e8ec; --muted: #8b919c;
+    --wave: #5b6b84; --wave-hi: #9fb3d1; --beat: #b06cff; --down: #ff9f43;
+    --first: #ff5d5d; --kick: #3ddc84; --play: #ffffff; --accent: #4da3ff;
+    --ok: #2e9e5b; --bad: #c0443e; --warn: #b8862b; --vdj: #3fd0e0; --cue: #ffd34d;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.4 system-ui, sans-serif; height: 100vh; display: flex; }
+  #list { width: 300px; border-right: 1px solid var(--line); overflow-y: auto; flex: none; }
+  #list .head { padding: 10px 12px; display: flex; gap: 6px; align-items: center; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); }
+  #list .head b { flex: 1; }
+  .group { padding: 6px 12px; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); background: var(--panel); border-bottom: 1px solid var(--line); }
+  .item { padding: 7px 12px; border-bottom: 1px solid var(--line); cursor: pointer; display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; }
+  .item:hover { background: var(--panel); }
+  .item.sel { background: #243149; }
+  .item .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .bpms { color: var(--muted); font-variant-numeric: tabular-nums; grid-column: 1; }
+  .item .st { grid-row: 1 / 3; grid-column: 2; align-self: center; font-size: 11px; padding: 1px 6px; border-radius: 9px; background: var(--line); color: var(--muted); }
+  .st.done { background: var(--ok); color: #fff; }
+  .st.auto { background: #266b43; color: #d8f3e2; }
+  .st.issue { background: var(--bad); color: #fff; }
+  main { flex: 1; display: flex; flex-direction: column; min-width: 0; padding: 12px 16px; gap: 10px; overflow-y: auto; }
+  h1 { font-size: 16px; margin: 0; }
+  .sub { color: var(--muted); }
+  .stats { display: flex; gap: 18px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
+  .stats div span { color: var(--muted); margin-right: 4px; }
+  .mismatch { color: var(--first); font-weight: 600; }
+  .stats .wide { flex-basis: 100%; }
+  .flag { font-size: 10px; padding: 0 5px; border-radius: 7px; margin-left: 4px; color: #fff; }
+  .flag.var { background: var(--warn); }
+  .flag.old { background: var(--bad); }
+  .flag.vdj { background: #1f7f8c; }
+  .flag.check { background: #8a4bd0; }
+  .flag.sure { background: #2b4a37; color: #9fd8b3; }
+  .doubtrow { background: #2a2140; border: 1px solid #8a4bd0; padding: 4px 8px; border-radius: 5px; }
+  .doubtrow ul { margin: 2px 0 0 0; padding-left: 18px; }
+  .doubtrow .nums { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  #list .head button.on { background: #8a4bd0; border-color: #8a4bd0; }
+  .whyrow { background: #17333a; border: 1px solid #1f7f8c; padding: 4px 8px; border-radius: 5px; }
+  .flagtext { color: var(--down); }
+  .warnrow { color: #fff; background: var(--bad); padding: 4px 8px; border-radius: 5px; }
+  canvas { width: 100%; display: block; background: var(--panel); border-radius: 6px; cursor: grab; touch-action: none; }
+  canvas:active { cursor: grabbing; }
+  #wave { height: 220px; }
+  #overview { height: 46px; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .row .label { color: var(--muted); width: 92px; }
+  button { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 5px; padding: 5px 10px; font: inherit; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.v-ok.on { background: var(--ok); border-color: var(--ok); }
+  button.v-bad.on { background: var(--bad); border-color: var(--bad); }
+  button.v-warn.on { background: var(--warn); border-color: var(--warn); }
+  input[type=text] { flex: 1; min-width: 200px; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 5px; padding: 5px 8px; font: inherit; }
+  .keys { color: var(--muted); font-size: 12px; }
+  kbd { background: var(--panel); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; font-size: 11px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin: 0 4px 0 10px; vertical-align: -1px; }
+  .titlebar { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+  .save-status { font-size: 11px; padding: 2px 8px; border-radius: 9px; background: var(--panel); border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .save-status.ok { border-color: var(--ok); color: #9fd8b3; }
+  .save-status.saving { border-color: var(--accent); color: var(--accent); }
+  .save-status.warn { border-color: var(--warn); color: var(--down); }
+  .vol { display: inline-flex; align-items: center; gap: 6px; background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 2px 8px 2px 4px; }
+  .vol button { border: none; background: transparent; padding: 2px 4px; line-height: 1; font-size: 13px; }
+  .vol button:hover { color: var(--accent); }
+  .vol input[type=range] { width: 88px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+  .vol span { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; min-width: 32px; text-align: right; }
+</style>
+</head>
+<body>
+<div id="list"><div class="head"><b>Tracks</b><button id="onlyCheck" title="Show only the songs the analysis is unsure of">Unsure only</button><button id="export">Export CSV</button></div><div id="items"></div></div>
+<main>
+  <div class="titlebar">
+    <div>
+      <h1 id="title">Loading…</h1>
+      <div class="sub" id="file"></div>
+    </div>
+    <span id="saveStatus" class="save-status">Connecting…</span>
+  </div>
+  <div class="stats" id="stats"></div>
+  <canvas id="wave"></canvas>
+  <canvas id="overview"></canvas>
+  <div class="legend sub"><i style="background:var(--beat)"></i>grid (beat)<i style="background:var(--down)"></i>downbeat<i style="background:var(--first)"></i>first downbeat<i style="background:var(--kick)"></i>your kick mark<i style="background:rgba(255,159,67,.45)"></i>tempo off the norm (overview)<span id="vdjLegend" style="display:none"><i style="background:var(--vdj)"></i><span class="vdjWho">your</span> VDJ grid (ticks at the top, tall = its 1)<i style="background:var(--cue)"></i><span class="vdjWho">your</span> VDJ cues</span></div>
+  <div class="row">
+    <button id="play">▶ Play</button>
+    <button id="click">Metronome off</button>
+    <span class="vol" id="volWrap" title="Playback & metronome volume (saved across sessions; scroll to adjust)">
+      <button id="mute" type="button" title="Mute / unmute">🔊</button>
+      <input type="range" id="volume" min="0" max="100" step="1" value="100" aria-label="Volume">
+      <span id="volVal">100%</span>
+    </span>
+    <button id="zoomOut">− Zoom</button><button id="zoomIn">+ Zoom</button>
+    <button id="toFirst">Go to first downbeat</button>
+    <span class="sub" id="time"></span>
+  </div>
+  <div class="row"><span class="label">Shift grid</span>
+    <button data-ms="-10">−10 ms</button><button data-ms="-1">−1 ms</button>
+    <button data-ms="1">+1 ms</button><button data-ms="10">+10 ms</button>
+    <button id="beatL">◀ downbeat −1 beat</button><button id="beatR">downbeat +1 beat ▶</button>
+    <button id="resetShift">Reset</button>
+  </div>
+  <div class="row"><span class="label">First kick</span>
+    <button id="markKick">Mark at playhead (K)</button><button id="clearKick">Clear</button>
+    <span class="sub">or Shift+click / Alt+click the waveform</span>
+  </div>
+  <div class="row"><span class="label">BPM</span>
+    <button class="v-ok" data-bpm="match">Matches</button>
+    <button class="v-warn" data-bpm="half">Half / double</button>
+    <button class="v-bad" data-bpm="wrong">Wrong</button>
+    <button class="v-warn" data-bpm="notag">No tag, by ear OK</button>
+  </div>
+  <div class="row"><span class="label">Grid</span>
+    <button class="v-ok" data-grid="ok">On beat</button>
+    <button class="v-warn" data-grid="shifted">Needed shifting</button>
+    <button class="v-bad" data-grid="wrong">Unusable</button>
+  </div>
+  <div class="row" id="truthRow" style="display:none"><span class="label">Which is right</span>
+    <button class="v-ok" data-truth="ours">Ours</button>
+    <button class="v-ok" data-truth="vdj"><span class="vdjWhoCap">My</span> VDJ grid</button>
+    <button class="v-warn" data-truth="neither">Neither (see shift / notes)</button>
+  </div>
+  <div class="row"><span class="label">Notes</span><input type="text" id="notes" placeholder="anything odd…"></div>
+  <div class="keys"><kbd>Space</kbd> play/pause · click to seek, drag to scrub, scroll to zoom (waveform and overview) · <kbd>←</kbd><kbd>→</kbd> shift 10 ms (<kbd>Shift</kbd> 1 ms) · <kbd>,</kbd><kbd>.</kbd> downbeat ±1 beat · <kbd>K</kbd> or <kbd>Shift</kbd>+click mark kick · <kbd>M</kbd> metronome · <kbd>↑</kbd><kbd>↓</kbd> previous/next track. Everything auto-saves to web/marks.json (and this browser).</div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const STORE = 'gridcheck.v1';
+let tracks = [], cur = -1, buffer = null, overviewPeaks = null;
+let ctx = null, masterGain = null, source = null, playStart = 0, playOffset = 0, playing = false;
+let zoom = 8, metronome = false, nextClick = 0, decodeToken = 0;
+const VOL_STORE = 'gridcheck.volume', MUTE_STORE = 'gridcheck.muted';
+let volume = 100, muted = false;
+try {
+  const sv = Number(localStorage.getItem(VOL_STORE));
+  if (localStorage.getItem(VOL_STORE) !== null && Number.isFinite(sv)) volume = Math.max(0, Math.min(100, Math.round(sv)));
+  muted = localStorage.getItem(MUTE_STORE) === '1';
+} catch (e) {}
+const gainForVolume = () => {
+  if (muted || volume <= 0) return 0;
+  const norm = volume / 100;
+  return norm * norm; // perceptual curve: 100% = 1.0, 50% = -12 dB
+};
+function ensureAudio() {
+  if (!ctx) {
+    ctx = new AudioContext();
+    masterGain = ctx.createGain();
+    masterGain.gain.value = gainForVolume();
+    masterGain.connect(ctx.destination);
+  }
+  return ctx;
+}
+function renderVolume() {
+  const eff = muted ? 0 : volume;
+  $('volume').value = String(eff);
+  $('volVal').textContent = `${eff}%`;
+  $('mute').textContent = eff === 0 ? '🔇' : eff < 50 ? '🔉' : '🔊';
+}
+function applyVolume(persist = true) {
+  renderVolume();
+  if (masterGain && ctx) {
+    masterGain.gain.cancelScheduledValues(ctx.currentTime);
+    masterGain.gain.setTargetAtTime(gainForVolume(), ctx.currentTime, 0.015);
+  }
+  if (persist) {
+    try {
+      localStorage.setItem(VOL_STORE, String(volume));
+      localStorage.setItem(MUTE_STORE, muted ? '1' : '0');
+    } catch (e) {}
+  }
+}
+// Overview zoom: window length in seconds (Infinity = whole track); ovFrozen holds the view still while dragging on it.
+let ovZoom = Infinity, ovFrozen = null;
+let marks = {};
+try { marks = JSON.parse(localStorage.getItem(STORE) || '{}'); } catch (e) { marks = {}; }
+
+const hasMarkData = (s) => !!(s && (s.shiftMs || s.beatShift || s.kick != null || s.bpm || s.grid || s.truth || (s.notes && s.notes.trim())));
+function mergeMark(serverEntry, localEntry) {
+  if (!serverEntry) return localEntry;
+  if (!localEntry) return serverEntry;
+  const st = typeof serverEntry.updatedAt === 'number' ? serverEntry.updatedAt : null;
+  const lt = typeof localEntry.updatedAt === 'number' ? localEntry.updatedAt : null;
+  if (st != null && lt != null) return lt > st ? localEntry : serverEntry;
+  if (lt != null) return localEntry;
+  if (st != null) return serverEntry;
+  return hasMarkData(serverEntry) ? serverEntry : localEntry;
+}
+function setSaveStatus(text, cls) {
+  const el = $('saveStatus');
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'save-status' + (cls ? ' ' + cls : '');
+}
+function saveLocal() {
+  try { localStorage.setItem(STORE, JSON.stringify(marks)); } catch (e) {}
+}
+
+const pendingFiles = new Set();
+let saveTimer = null, saveInFlight = false, syncFullPending = false;
+
+function buildPendingPayload(full, files) {
+  if (full) {
+    const out = {};
+    for (const [k, v] of Object.entries(marks)) {
+      if (hasMarkData(v) || v?.updatedAt != null) out[k] = v;
+    }
+    return { marks: out };
+  }
+  if (files.length === 1 && marks[files[0]]) return { file: files[0], mark: marks[files[0]] };
+  const out = {};
+  for (const f of files) if (marks[f]) out[f] = marks[f];
+  return { marks: out };
+}
+
+async function flushDiskSave() {
+  if (saveInFlight || (!syncFullPending && !pendingFiles.size)) return;
+  saveInFlight = true;
+  const wasFull = syncFullPending;
+  const batch = [...pendingFiles];
+  syncFullPending = false;
+  pendingFiles.clear();
+  const payload = buildPendingPayload(wasFull, batch);
+  setSaveStatus('Saving…', 'saving');
+  let ok = false;
+  try {
+    const res = await fetch('/api/marks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      cache: 'no-store',
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    ok = true;
+    setSaveStatus(`Saved to marks.json (${data.count})`, 'ok');
+  } catch (e) {
+    if (wasFull) syncFullPending = true;
+    for (const f of batch) pendingFiles.add(f);
+    setSaveStatus('Browser only (run web/server.py to auto-save)', 'warn');
+  } finally {
+    saveInFlight = false;
+    if (ok && (syncFullPending || pendingFiles.size)) flushDiskSave();
+  }
+}
+
+function flushBeacon() {
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+  if (!syncFullPending && !pendingFiles.size) return;
+  const payload = buildPendingPayload(syncFullPending, [...pendingFiles]);
+  try {
+    if (navigator.sendBeacon && navigator.sendBeacon('/api/marks', new Blob([JSON.stringify(payload)], { type: 'application/json' }))) {
+      syncFullPending = false;
+      pendingFiles.clear();
+    }
+  } catch (e) {}
+}
+window.addEventListener('pagehide', flushBeacon);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushBeacon(); });
+
+const save = (delayMs = 0) => {
+  if (cur >= 0 && tracks[cur]) {
+    const f = tracks[cur].file;
+    if (marks[f]) marks[f].updatedAt = Date.now();
+    pendingFiles.add(f);
+  }
+  saveLocal();
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+  if (delayMs > 0) saveTimer = setTimeout(() => { saveTimer = null; flushDiskSave(); }, delayMs);
+  else flushDiskSave();
+};
+
+async function syncMarksFromServer() {
+  try {
+    const res = await fetch('/api/marks', { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    const serverMarks = (data && data.marks && typeof data.marks === 'object') ? data.marks : {};
+    const merged = { ...serverMarks };
+    let needUpload = false;
+    for (const [f, localEntry] of Object.entries(marks)) {
+      if (!hasMarkData(localEntry) && localEntry?.updatedAt == null) continue;
+      const chosen = mergeMark(serverMarks[f], localEntry);
+      merged[f] = chosen;
+      if (chosen !== serverMarks[f]) needUpload = true;
+    }
+    marks = merged;
+    saveLocal();
+    if (needUpload) {
+      syncFullPending = true;
+      await flushDiskSave();
+    } else {
+      setSaveStatus(`Synced with marks.json (${Object.keys(serverMarks).length})`, 'ok');
+    }
+  } catch (e) {
+    setSaveStatus('Browser only (run web/server.py to auto-save)', 'warn');
+  }
+}
+
+const m = () => { const f = tracks[cur].file; return marks[f] || (marks[f] = { shiftMs: 0, beatShift: 0, kick: null, bpm: null, grid: null, notes: '' }); };
+
+// The analysed grid starts at its first downbeat. Before that (drumless intros) we extend it back to the start of
+// the track at the median of the first 8 intervals, so the downbeat can be moved earlier than the analysis put it.
+// Each beat: [time, bar (0 = downbeat), n, extrapolated], n = beat number with the analysed first downbeat at 0.
+function gridFor(t, s) {
+  const shift = (s.shiftMs || 0) / 1000, k = s.beatShift || 0, src = t.beats;
+  if (!src.length) return [];
+  const iv = [];
+  for (let i = 1; i < Math.min(src.length, 9); i++) iv.push(src[i][0] - src[i - 1][0]);
+  iv.sort((a, b) => a - b);
+  const spb = iv.length ? iv[iv.length >> 1] : 0.5;
+  const out = [];
+  for (let n = -1; src[0][0] + n * spb + shift > -spb; n--) out.unshift([src[0][0] + n * spb, ((n % 4) + 4) % 4, n, true]);
+  src.forEach(([time, bar], n) => out.push([time, bar, n, false]));
+  // Moving the downbeat by k beats renumbers the bars; the first downbeat is beat n = k.
+  return out.map(([time, bar, n, x]) => [time + shift, ((bar - k) % 4 + 4) % 4, n, x]);
+}
+function firstDownbeatFor(t, s) {
+  const b = gridFor(t, s).find(([, , n]) => n === (s.beatShift || 0));
+  return b ? b[0] : null;
+}
+// The user's own VirtualDJ grid for songs that came from the laptop database: constant, its 1 at vdj.anchor.
+// Each beat: [time, bar (0 = VDJ's 1)].
+// Whose VDJ grid it is: the user's own unless the track says (t.vdj.who, e.g. a friend's database).
+const vdjWho = (t, cap) => t.vdj && t.vdj.who ? t.vdj.who + "'s" : (cap ? 'Your' : 'your');
+function vdjBeats(t) {
+  if (!t.vdj) return [];
+  if (t._vdjBeats) return t._vdjBeats;
+  const spb = 60 / t.vdj.bpm, a = t.vdj.anchor, out = [];
+  for (let n = Math.ceil(-a / spb); a + n * spb <= t.duration; n++) out.push([a + n * spb, ((n % 4) + 4) % 4]);
+  return (t._vdjBeats = out);
+}
+function beats() { return gridFor(tracks[cur], m()); }
+function firstDownbeat() { return firstDownbeatFor(tracks[cur], m()); }
+const now = () => playing ? playOffset + (ctx.currentTime - playStart) : playOffset;
+const fmt = (s) => s == null ? '–' : `${Math.floor(s / 60)}:${(s % 60).toFixed(3).padStart(6, '0')}`;
+
+function ratio(a, b) {
+  if (!a || !b) return null;
+  for (const [k, name] of [[1, 'same'], [2, 'double'], [0.5, 'half'], [1.5, '3:2'], [2 / 3, '2:3']])
+    if (Math.abs(a / (b * k) - 1) < 0.02) return name;
+  return 'different';
+}
+
+// Identifies the analysis a shift was made on: when the song's grid is re-analysed, an old shift no longer fits.
+const gridKey = (t) => `${t.bpm}|${(t.first_downbeat ?? 0).toFixed(3)}|${t.beats.length}`;
+const staleShift = (t, s) => !!(s && (s.shiftMs || s.beatShift) && s.key !== gridKey(t));
+const mmss = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+
+// The analysis's own doubts about a grid (beat_ai_export "confidence"); songs analysed before it existed have none.
+const doubts = (t) => t.confidence?.doubts || [];
+const unsure = (t) => t.confidence ? !t.confidence.sure : false;
+let onlyCheck = false;
+try { onlyCheck = localStorage.getItem('gridcheck.onlyCheck') === '1'; } catch (e) {}
+const shown = (i) => !onlyCheck || unsure(tracks[i]) || i === cur;
+function step(d) {
+  for (let i = cur + d; i >= 0 && i < tracks.length; i += d) if (shown(i)) return select(i);
+}
+
+function renderList() {
+  $('items').innerHTML = '';
+  $('onlyCheck').classList.toggle('on', onlyCheck);
+  $('onlyCheck').textContent = `Unsure only (${tracks.filter(unsure).length})`;
+  let lastSet;
+  tracks.forEach((t, i) => {
+    if (!shown(i)) return;
+    if (t.set && t.set !== lastSet) {
+      const h = document.createElement('div');
+      h.className = 'group';
+      const inSet = tracks.filter(x => x.set === t.set);
+      const doneCnt = inSet.filter(x => { const sx = marks[x.file]; return sx && sx.bpm && sx.grid; }).length;
+      h.textContent = `${t.set} (${doneCnt}/${inSet.length} done${inSet.some(x => x.confidence) ? `, ${inSet.filter(unsure).length} unsure` : ''})`;
+      $('items').appendChild(h);
+    }
+    lastSet = t.set;
+    const s = marks[t.file] || {};
+    const el = document.createElement('div');
+    el.className = 'item' + (i === cur ? ' sel' : '');
+    const done = s.bpm && s.grid;
+    const issue = s.bpm === 'wrong' || s.grid === 'wrong';
+    const auto = !issue && done && !!s.autoApproved;
+    const r = ratio(t.bpm, t.tag_bpm);
+    const ds = doubts(t);
+    const tip = ds.map(d => d.text).join('\n').replace(/"/g, '&quot;');
+    const flags = (ds.length ? ` <span class="flag check" title="${tip}">check ${ds.some(d => d.about === 'bar') ? 'the 1' : 'beats'}${ds.length > 1 ? ' +' + (ds.length - 1) : ''}</span>` : '') +
+      (t.steady === false ? ' <span class="flag var">variable tempo</span>' : '') +
+      (staleShift(t, s) ? ' <span class="flag old">old shift</span>' : '') +
+      (t.vdj ? ' <span class="flag vdj">vs VDJ</span>' : '');
+    el.innerHTML = `<div class="name"></div><div class="bpms">tag ${t.tag_bpm ?? '–'} · ours ${t.bpm ?? '–'}${r && r !== 'same' ? ' · ' + r : ''}${flags}</div>
+      <span class="st ${issue ? 'issue' : auto ? 'auto' : done ? 'done' : ''}"${auto ? ' title="Auto-approved from spot-checked sure batch"' : ''}>${issue ? 'issue' : auto ? 'auto-ok' : done ? 'checked' : 'todo'}</span>`;
+    el.querySelector('.name').textContent = t.title && t.artist ? `${t.artist} – ${t.title}` : t.file;
+    el.onclick = () => select(i);
+    $('items').appendChild(el);
+  });
+}
+
+function renderInfo() {
+  const t = tracks[cur], s = m(), fd = firstDownbeat();
+  $('title').textContent = t.title && t.artist ? `${t.artist} – ${t.title}` : t.file;
+  $('file').textContent = t.file;
+  const r = ratio(t.bpm, t.tag_bpm);
+  const kickDelta = s.kick != null && fd != null ? ((s.kick - fd) * 1000).toFixed(0) + ' ms' : '–';
+  $('stats').innerHTML = `
+    <div><span>Tag BPM</span>${t.tag_bpm ?? 'none'}</div>
+    <div><span>Analysed BPM</span><b class="${r && r !== 'same' ? 'mismatch' : ''}">${t.bpm ?? 'no grid'}</b>${r && r !== 'same' ? ' (' + r + ')' : ''}</div>
+    <div><span>First downbeat</span>${fmt(fd)}</div>
+    <div><span>Your kick</span>${fmt(s.kick)}</div>
+    <div><span>Kick − downbeat</span>${kickDelta}</div>
+    <div><span>Shift</span>${s.shiftMs} ms, ${s.beatShift} beat(s)</div>
+    <div class="wide"><span>Tempo</span>${t.steady === false
+      ? `<b class="flagtext">VARIABLE</b> around ${t.bpm} BPM: ` + (t.deviations || []).map(d => `${mmss(d.start)}–${mmss(d.end)} at ${d.bpm}`).join(', ')
+      : t.steady ? 'steady (one exact tempo)' : '–'}</div>
+    ${confidenceRow(t)}
+    ${s.autoApproved ? `<div class="wide"><span>Review</span><span class="flag sure">auto-approved</span> marked checked &amp; correct from spot-checked sure batch (any edit upgrades to manual check)</div>` : ''}
+    ${t.vdj ? `<div><span>${vdjWho(t, true)} VDJ BPM</span>${t.vdj.bpm}</div><div><span>${vdjWho(t, true)} VDJ 1 at</span>${fmt(t.vdj.anchor)}</div>
+      <div><span>${vdjWho(t, true)} VDJ cues</span>${t.vdj.cues.map(c => `${c.num}: ${fmt(c.pos)}`).join(' · ')}</div>
+      <div class="wide whyrow"><span>Why it's here</span>${t.why || ''}</div>` : ''}
+    ${staleShift(t, s) ? `<div class="wide warnrow">Your shift (${s.shiftMs} ms, ${s.beatShift} beats) was set on an earlier analysis of this song, so it no longer fits the grid. Press Reset, then check it again.</div>` : ''}`;
+  document.querySelectorAll('[data-bpm]').forEach(b => b.classList.toggle('on', s.bpm === b.dataset.bpm));
+  document.querySelectorAll('[data-grid]').forEach(b => b.classList.toggle('on', s.grid === b.dataset.grid));
+  document.querySelectorAll('[data-truth]').forEach(b => b.classList.toggle('on', s.truth === b.dataset.truth));
+  $('truthRow').style.display = t.vdj ? '' : 'none';
+  $('vdjLegend').style.display = t.vdj ? '' : 'none';
+  document.querySelectorAll('.vdjWho').forEach(e => e.textContent = vdjWho(t, false));
+  document.querySelectorAll('.vdjWhoCap').forEach(e => e.textContent = t.vdj && t.vdj.who ? t.vdj.who + "'s" : 'My');
+  if (document.activeElement !== $('notes')) $('notes').value = s.notes || '';
+}
+
+// What the analysis was unsure of, and the numbers behind it.
+function confidenceRow(t) {
+  const c = t.confidence;
+  if (!c) return '';
+  if (c.sure) return `<div class="wide"><span>Confidence</span><span class="flag sure">sure</span> no close calls in this analysis</div>`;
+  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  const nums = [];
+  if (c.steady_share != null) nums.push(`on the line ${Math.round(c.steady_share * 100)} %`);
+  if (c.half_ratio != null) nums.push(`beat vs off-beat ${c.half_ratio > 100 ? '>100' : c.half_ratio.toFixed(2)}×`);
+  if (c.halved_beats) nums.push(`${c.halved_beats} beats halved`);
+  if (c.bar_support) nums.push('downbeat support 1/2/3/4: ' + c.bar_support.map(v => v.toFixed(2)).join(' / '));
+  if (c.downbeat_strength != null) nums.push(`downbeat strength ${c.downbeat_strength.toFixed(2)}`);
+  if (c.kick) nums.push(`kick ${c.kick.call}${c.kick.offset != null ? ' +' + c.kick.offset + ' beats' : ''}${c.kick.share != null ? ', share ' + c.kick.share.toFixed(2) : ''}${c.kick.leads_in ? ', leads in' : ''}`);
+  if (c.bar_changes) nums.push(`${c.bar_changes} bar changes`);
+  return `<div class="wide doubtrow"><span>Check</span><ul>${c.doubts.map(d => `<li>${esc(d.text)}</li>`).join('')}</ul><div class="nums">${esc(nums.join(' · '))}</div></div>`;
+}
+
+function changed() { delete m().autoApproved; save(); renderInfo(); renderList(); draw(); }
+
+async function select(i) {
+  stop();
+  cur = i; playOffset = 0; buffer = null; overviewPeaks = null; ovZoom = Infinity; anchor = 0.35; ovAnchor = 0.5;
+  try { localStorage.setItem('gridcheck.last', tracks[i].file); } catch (e) {}
+  renderList(); renderInfo(); draw();
+  const token = ++decodeToken;
+  ensureAudio();
+  try {
+    const data = await fetch('audio/' + encodeURIComponent(tracks[i].file)).then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); });
+    const buf = await ctx.decodeAudioData(data);
+    if (token !== decodeToken) return;
+    buffer = buf;
+    overviewPeaks = peaks(buf, Math.ceil(buf.duration * 100)); // 10 ms bins, fine enough for a zoomed overview
+    const fd = firstDownbeat();
+    playOffset = Math.max(0, (m().kick ?? fd ?? 0) - 1);
+    draw();
+  } catch (e) {
+    $('file').textContent = tracks[i].file + ' — could not load audio: ' + e.message;
+  }
+}
+
+function mono(buf) {
+  if (buf._mono) return buf._mono;
+  const a = buf.getChannelData(0), b = buf.numberOfChannels > 1 ? buf.getChannelData(1) : a;
+  const out = new Float32Array(a.length);
+  for (let i = 0; i < a.length; i++) out[i] = (a[i] + b[i]) * 0.5;
+  return (buf._mono = out);
+}
+function peaks(buf, n) {
+  const d = mono(buf), step = d.length / n, out = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    let mx = 0;
+    for (let j = Math.floor(i * step), e = Math.floor((i + 1) * step); j < e; j++) { const v = Math.abs(d[j]); if (v > mx) mx = v; }
+    out[i] = mx;
+  }
+  return out;
+}
+
+function setupCanvas(c) {
+  const dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  if (c.width !== w * dpr || c.height !== h * dpr) { c.width = w * dpr; c.height = h * dpr; }
+  const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return [g, w, h];
+}
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+
+// Where the playhead sits in each view, as a fraction of its width. The views follow the playhead at this
+// fraction; zooming changes it so that the time under the mouse stays put (it may leave 0..1 while paused).
+let anchor = 0.35, ovAnchor = 0.5;
+function viewStart() { return now() - zoom * anchor; }
+
+// Overview range [start, length]: the whole track, or a window that follows the playhead, kept inside the track.
+function ovRange() {
+  if (ovFrozen) return ovFrozen;
+  const dur = tracks[cur].duration, len = Math.min(ovZoom, dur);
+  return [Math.min(Math.max(0, now() - len * ovAnchor), dur - len), len];
+}
+
+// Bring the playhead back into view if zooming parked it off screen.
+function keepPlayheadVisible() {
+  if (anchor < 0 || anchor > 1) anchor = 0.35;
+  if (ovAnchor < 0 || ovAnchor > 1) ovAnchor = 0.5;
+}
+
+function draw() {
+  const [g, w, h] = setupCanvas($('wave'));
+  g.clearRect(0, 0, w, h);
+  if (cur < 0) return;
+  const t0 = viewStart(), pps = w / zoom, mid = h / 2;
+  if (buffer) {
+    const d = mono(buffer), sr = buffer.sampleRate;
+    g.fillStyle = css('--wave');
+    for (let x = 0; x < w; x++) {
+      const a = Math.floor((t0 + x / pps) * sr), b = Math.floor((t0 + (x + 1) / pps) * sr);
+      if (b <= 0 || a >= d.length) continue;
+      let lo = 0, hi = 0;
+      for (let j = Math.max(0, a); j < Math.min(d.length, b); j++) { const v = d[j]; if (v < lo) lo = v; if (v > hi) hi = v; }
+      g.fillRect(x, mid - hi * mid * 0.95, 1, Math.max(1, (hi - lo) * mid * 0.95));
+    }
+  } else {
+    g.fillStyle = css('--muted'); g.fillText('decoding…', 12, 20);
+  }
+  const fd = firstDownbeat();
+  for (const [time, bar, , extra] of beats()) {
+    if (time < t0 || time > t0 + zoom) continue;
+    const x = (time - t0) * pps;
+    const first = fd != null && Math.abs(time - fd) < 1e-6;
+    g.globalAlpha = extra && !first ? 0.45 : 1; // extended (not analysed) beats are dimmer
+    g.fillStyle = first ? css('--first') : bar === 0 ? css('--down') : css('--beat');
+    g.fillRect(Math.round(x) - (bar === 0 ? 1 : 0), 0, bar === 0 || first ? 2 : 1, h);
+    if (bar === 0 && zoom <= 16) { g.fillText(first ? '1st' : '1', x + 3, 12); }
+  }
+  g.globalAlpha = 1;
+  const v = tracks[cur].vdj;
+  if (v) { // the user's VDJ grid as ticks along the top (its 1s taller), their cues as markers along the bottom
+    g.fillStyle = css('--vdj');
+    for (const [time, bar] of vdjBeats(tracks[cur])) {
+      if (time < t0 || time > t0 + zoom) continue;
+      const x = Math.round((time - t0) * pps);
+      g.fillRect(x - (bar === 0 ? 1 : 0), 0, bar === 0 ? 3 : 1, bar === 0 ? 36 : 16);
+      if (bar === 0 && zoom <= 16) g.fillText('VDJ 1', x + 4, 30);
+    }
+    g.fillStyle = css('--cue');
+    for (const c of v.cues) {
+      if (c.pos < t0 || c.pos > t0 + zoom) continue;
+      const x = (c.pos - t0) * pps;
+      g.beginPath(); g.moveTo(x, h); g.lineTo(x - 6, h - 12); g.lineTo(x + 6, h - 12); g.fill();
+      g.fillText('cue ' + c.num, x + 8, h - 18);
+    }
+  }
+  const k = m().kick;
+  if (k != null && k >= t0 && k <= t0 + zoom) {
+    const x = (k - t0) * pps; g.fillStyle = css('--kick'); g.fillRect(x - 1, 0, 2, h); g.fillText('kick', x + 3, h - 6);
+  }
+  g.fillStyle = css('--play'); g.fillRect(Math.round(zoom * anchor * pps), 0, 1, h);
+
+  const [o, ow, oh] = setupCanvas($('overview'));
+  o.clearRect(0, 0, ow, oh);
+  const dur = tracks[cur].duration, [os, ol] = ovRange(), ox = (t) => (t - os) / ol * ow;
+  if (overviewPeaks) {
+    o.fillStyle = css('--wave');
+    const bins = overviewPeaks.length, perSec = bins / dur;
+    for (let x = 0; x < ow; x++) {
+      const a = Math.floor((os + x / ow * ol) * perSec), b = Math.max(a + 1, Math.floor((os + (x + 1) / ow * ol) * perSec));
+      let v = 0;
+      for (let j = Math.max(0, a); j < Math.min(bins, b); j++) if (overviewPeaks[j] > v) v = overviewPeaks[j];
+      o.fillRect(x, oh / 2 - v * oh / 2, 1, Math.max(1, v * oh));
+    }
+  }
+  if (ol < dur) { // beat lines once zoomed in far enough to tell them apart
+    for (const [time, bar] of beats()) {
+      if (time < os || time > os + ol || (bar !== 0 && ol > 40)) continue;
+      o.fillStyle = bar === 0 ? css('--down') : css('--beat'); o.fillRect(ox(time), 0, 1, oh);
+    }
+  }
+  for (const d of tracks[cur].deviations || []) { // stretches off the typical tempo
+    o.fillStyle = 'rgba(255,159,67,.22)'; o.fillRect(ox(d.start), 0, (d.end - d.start) / ol * ow, oh);
+  }
+  o.fillStyle = 'rgba(77,163,255,.18)'; o.fillRect(ox(t0), 0, zoom / ol * ow, oh);
+  if (fd != null) { o.fillStyle = css('--first'); o.fillRect(ox(fd), 0, 2, oh); }
+  if (k != null) { o.fillStyle = css('--kick'); o.fillRect(ox(k), 0, 2, oh); }
+  if (v) { o.fillStyle = css('--cue'); for (const c of v.cues) o.fillRect(ox(c.pos) - 1, oh - 12, 3, 12); }
+  o.fillStyle = css('--play'); o.fillRect(ox(now()), 0, 1, oh);
+  const win = (z) => z < 10 ? z.toFixed(1) : Math.round(z);
+  $('time').textContent = `${fmt(now())} / ${fmt(dur)} · window ${win(zoom)} s · overview ${ol < dur ? win(ol) + ' s' : 'whole track'}`;
+}
+
+function play() {
+  if (!buffer) return;
+  keepPlayheadVisible();
+  ensureAudio();
+  if (ctx.state === 'suspended') ctx.resume();
+  source = ctx.createBufferSource(); source.buffer = buffer; source.connect(masterGain);
+  playStart = ctx.currentTime; source.start(0, Math.max(0, playOffset)); playing = true; nextClick = playOffset;
+  source.onended = () => { if (playing && now() >= buffer.duration - 0.05) { stop(); playOffset = 0; } };
+  $('play').textContent = '❚❚ Pause';
+}
+function stop() {
+  if (source) { source.onended = null; try { source.stop(); } catch (e) {} source = null; }
+  if (playing) playOffset = now();
+  playing = false; $('play').textContent = '▶ Play';
+}
+function seek(t) { keepPlayheadVisible(); const was = playing; stop(); playOffset = Math.max(0, Math.min(t, tracks[cur].duration)); if (was) play(); draw(); }
+
+function scheduleClicks() {
+  if (!playing || !metronome) return;
+  const horizon = now() + 0.15;
+  for (const [time, bar] of beats()) {
+    if (time < nextClick || time >= horizon) continue;
+    const at = playStart + (time - playOffset);
+    if (at < ctx.currentTime) continue;
+    const osc = ctx.createOscillator(), gain = ctx.createGain();
+    osc.frequency.value = bar === 0 ? 1760 : 1100;
+    gain.gain.setValueAtTime(0.35, at); gain.gain.exponentialRampToValueAtTime(0.001, at + 0.04);
+    osc.connect(gain).connect(masterGain); osc.start(at); osc.stop(at + 0.05);
+  }
+  nextClick = horizon;
+}
+
+function loop() { if (playing) { scheduleClicks(); draw(); } requestAnimationFrame(loop); }
+
+// A shift belongs to the analysis it was made on (s.key). Adjusting an old one keeps its warning until Reset.
+function noteShift(s) { if (!staleShift(tracks[cur], s)) s.key = gridKey(tracks[cur]); }
+function shiftMs(d) {
+  const s = m();
+  noteShift(s); s.shiftMs = Math.round((s.shiftMs + d) * 10) / 10; changed();
+}
+// Move the first downbeat by whole beats, earlier (−) or later (+); it can go back into the extended intro beats.
+function shiftBeat(d) {
+  const s = m(), next = (s.beatShift || 0) + d, g = gridFor(tracks[cur], { ...s, beatShift: next });
+  if (!g.some(([time, , n]) => n === next && time >= 0 && time <= tracks[cur].duration)) return;
+  noteShift(s); s.beatShift = next; changed();
+}
+function markKick(t) { m().kick = Math.round(t * 1000) / 1000; changed(); }
+
+// Dragging: on the waveform, grab the audio and pull it (like a record); on the overview, move the playhead to the
+// pointer. A press that does not move more than 3 px is a click: seek there (Shift+ or Alt+click on the waveform marks
+// the kick).
+let drag = null;
+function startDrag(e, kind) {
+  if (cur < 0 || e.button !== 0) return;
+  e.currentTarget.setPointerCapture(e.pointerId);
+  const r = e.currentTarget.getBoundingClientRect();
+  drag = { kind, x0: e.clientX, r, t0: now(), view0: viewStart(), moved: false, wasPlaying: playing, alt: e.altKey || e.shiftKey };
+  if (kind === 'overview') ovFrozen = ovRange();
+}
+function moveDrag(e) {
+  if (!drag) return;
+  if (!drag.moved && Math.abs(e.clientX - drag.x0) <= 3) return;
+  if (!drag.moved) { drag.moved = true; if (playing) stop(); }
+  const dur = tracks[cur].duration;
+  if (drag.kind === 'wave') playOffset = drag.t0 - (e.clientX - drag.x0) / drag.r.width * zoom;
+  else playOffset = ovFrozen[0] + (e.clientX - drag.r.left) / drag.r.width * ovFrozen[1];
+  playOffset = Math.max(0, Math.min(playOffset, dur));
+  draw();
+}
+function endDrag(e) {
+  if (!drag) return;
+  const d = drag; drag = null;
+  if (!d.moved) {
+    const f = (e.clientX - d.r.left) / d.r.width;
+    if (d.kind === 'wave') { const t = d.view0 + f * zoom; if (d.alt) markKick(t); else { anchor = f; seek(t); } }
+    else { const [os, ol] = ovFrozen; ovFrozen = null; seek(os + f * ol); }
+  } else if (d.wasPlaying) play();
+  ovFrozen = null;
+  draw();
+}
+for (const [id, kind] of [['wave', 'wave'], ['overview', 'overview']]) {
+  $(id).addEventListener('pointerdown', (e) => startDrag(e, kind));
+  $(id).addEventListener('pointermove', moveDrag);
+  $(id).addEventListener('pointerup', endDrag);
+  $(id).addEventListener('pointercancel', endDrag);
+}
+// Scroll wheel zooms around the playhead: up = in, down = out.
+$('wave').addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const dy = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+  const r = e.currentTarget.getBoundingClientRect(), f = (e.clientX - r.left) / r.width;
+  const tc = viewStart() + f * zoom; // time under the mouse, kept there
+  zoom = Math.min(64, Math.max(0.5, zoom * Math.pow(1.0015, dy)));
+  anchor = (now() - tc) / zoom + f;
+  draw();
+}, { passive: false });
+// Scroll on the overview zooms it, towards the mouse, from the whole track down to 10 s.
+$('overview').addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const dur = tracks[cur].duration, dy = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+  const r = e.currentTarget.getBoundingClientRect(), f = (e.clientX - r.left) / r.width;
+  const [os, ol] = ovRange(), tc = os + f * ol;
+  const len = ol * Math.pow(1.0015, dy);
+  ovZoom = len >= dur ? Infinity : Math.max(10, len);
+  ovAnchor = (now() - tc) / Math.min(ovZoom, dur) + f;
+  draw();
+}, { passive: false });
+$('play').onclick = () => playing ? stop() : play();
+$('click').onclick = () => { metronome = !metronome; $('click').textContent = 'Metronome ' + (metronome ? 'on' : 'off'); $('click').classList.toggle('on', metronome); nextClick = now(); };
+$('volume').oninput = (e) => {
+  const v = Math.max(0, Math.min(100, Math.round(Number(e.target.value) || 0)));
+  volume = v;
+  muted = v === 0;
+  applyVolume(true);
+};
+$('volume').onchange = (e) => e.target.blur();
+$('mute').onclick = () => {
+  if (muted || volume === 0) {
+    muted = false;
+    if (volume === 0) volume = 50;
+  } else {
+    muted = true;
+  }
+  applyVolume(true);
+  $('mute').blur();
+};
+$('volWrap').addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const step = e.deltaY < 0 ? 5 : -5;
+  const base = muted ? 0 : volume;
+  volume = Math.max(0, Math.min(100, base + step));
+  muted = volume === 0;
+  applyVolume(true);
+}, { passive: false });
+renderVolume();
+$('zoomIn').onclick = () => { zoom = Math.max(0.5, zoom / 2); draw(); };
+$('zoomOut').onclick = () => { zoom = Math.min(64, zoom * 2); draw(); };
+$('toFirst').onclick = () => { const fd = firstDownbeat(); if (fd != null) seek(Math.max(0, fd - 0.5)); };
+document.querySelectorAll('[data-ms]').forEach(b => b.onclick = () => shiftMs(+b.dataset.ms));
+$('beatL').onclick = () => shiftBeat(-1);
+$('beatR').onclick = () => shiftBeat(1);
+$('resetShift').onclick = () => { const s = m(); s.shiftMs = 0; s.beatShift = 0; s.key = gridKey(tracks[cur]); changed(); };
+$('markKick').onclick = () => markKick(now());
+$('clearKick').onclick = () => { m().kick = null; changed(); };
+document.querySelectorAll('[data-bpm]').forEach(b => b.onclick = () => { m().bpm = m().bpm === b.dataset.bpm ? null : b.dataset.bpm; changed(); });
+document.querySelectorAll('[data-grid]').forEach(b => b.onclick = () => { m().grid = m().grid === b.dataset.grid ? null : b.dataset.grid; changed(); });
+document.querySelectorAll('[data-truth]').forEach(b => b.onclick = () => { m().truth = m().truth === b.dataset.truth ? null : b.dataset.truth; changed(); });
+$('notes').oninput = (e) => { const wasAuto = !!m().autoApproved; delete m().autoApproved; m().notes = e.target.value; save(300); if (wasAuto) { renderInfo(); renderList(); } };
+
+// A lone Alt press/release makes Chrome on Windows focus its menu, and the next Space then opens it. Swallow it.
+for (const type of ['keydown', 'keyup']) {
+  window.addEventListener(type, (e) => { if (e.key === 'Alt') e.preventDefault(); }, true);
+}
+document.addEventListener('keydown', (e) => {
+  if ((e.target.tagName === 'INPUT' && e.target.type !== 'range') || e.target.tagName === 'TEXTAREA' || cur < 0) return;
+  const k = e.key;
+  if (k === ' ') { e.preventDefault(); playing ? stop() : play(); }
+  else if (k === 'ArrowLeft') { e.preventDefault(); shiftMs(e.shiftKey ? -1 : -10); }
+  else if (k === 'ArrowRight') { e.preventDefault(); shiftMs(e.shiftKey ? 1 : 10); }
+  else if (k === ',') shiftBeat(-1);
+  else if (k === '.') shiftBeat(1);
+  else if (k === 'k' || k === 'K') markKick(now());
+  else if (k === 'm' || k === 'M') $('click').onclick();
+  else if (k === 'ArrowDown') { e.preventDefault(); step(1); }
+  else if (k === 'ArrowUp') { e.preventDefault(); step(-1); }
+});
+
+$('onlyCheck').onclick = () => {
+  onlyCheck = !onlyCheck;
+  try { localStorage.setItem('gridcheck.onlyCheck', onlyCheck ? '1' : '0'); } catch (e) {}
+  renderList();
+  document.querySelector('.item.sel')?.scrollIntoView({ block: 'center' });
+};
+
+$('export').onclick = () => {
+  const head = ['set', 'file', 'tag_bpm', 'analysed_bpm', 'tempo', 'bpm_verdict', 'grid_verdict', 'shift_ms', 'downbeat_shift_beats', 'first_downbeat_analysed', 'first_downbeat_after_shift', 'kick', 'kick_minus_downbeat_ms', 'vdj_bpm', 'which_is_right', 'notes', 'analysis_doubts', 'review_status'];
+  const rows = tracks.map((t) => {
+    const s = marks[t.file] || {};
+    const f = firstDownbeatFor(t, s), fd = f == null ? null : Math.round(f * 10000) / 10000;
+    const kd = s.kick != null && fd != null ? Math.round((s.kick - fd) * 1000) : '';
+    const tempo = t.steady ? 'steady' : (t.deviations || []).map(d => `${mmss(d.start)}-${mmss(d.end)} ${d.bpm}`).join('; ') || 'variable';
+    const rstat = s.autoApproved ? 'auto_approved' : ((s.bpm && s.grid) ? 'manually_checked' : '');
+    return [t.set ?? '', t.file, t.tag_bpm ?? '', t.bpm ?? '', tempo, s.bpm ?? '', s.grid ?? '', s.shiftMs ?? 0, s.beatShift ?? 0, t.first_downbeat ?? '', fd ?? '', s.kick ?? '', kd, t.vdj?.bpm ?? '', s.truth ?? '', s.notes ?? '', t.confidence ? (doubts(t).map(d => d.code).join(' ') || 'sure') : '', rstat];
+  });
+  const csv = [head, ...rows].map(r => r.map(v => /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : v).join(',')).join('\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'grid_check.csv'; a.click();
+};
+
+window.addEventListener('resize', draw);
+// Reopen the song selected last time (falls back to the first one).
+function lastSelected() {
+  let file = null;
+  try { file = localStorage.getItem('gridcheck.last'); } catch (e) {}
+  return Math.max(0, tracks.findIndex(t => t.file === file));
+}
+Promise.all([
+  fetch('grids.json', { cache: 'no-cache' }).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }),
+  syncMarksFromServer(),
+]).then(([j]) => {
+  tracks = j.tracks; renderList();
+  if (!tracks.length) return;
+  select(lastSelected());
+  document.querySelector('.item.sel')?.scrollIntoView({ block: 'center' });
+})
+  .catch(e => { $('title').textContent = 'Could not load grids.json: ' + e.message; });
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+/target
+Cargo.lock
+.DS_Store
+__pycache__/
+*.pyc
+web/grids.json
+web/marks.json
+web/marks.json.tmp
+web/audio/

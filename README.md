@@ -44,6 +44,7 @@ You can pass any mix of individual audio files (`.mp3`, `.flac`, `.wav`, `.m4a`,
 #### CLI options
 - `-o, --out <PATH>` — Output JSON path (default: `web/grids.json`)
 - `-m, --model <PATH>` — Custom `.onnx` model path (default: auto-discovers `models/beat_this_ft949_wise75.onnx` or `BEAT_DETECT_MODEL`)
+- `-j, --jobs <N>` — Parallel worker count (default: auto)
 - `--cpu` — Force CPU inference
 - `--stems` / `--no-stems` — Optionally check VirtualDJ `.vdjstems` kick stems when present next to a track (off by default)
 

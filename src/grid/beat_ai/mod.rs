@@ -7,6 +7,7 @@
 pub mod dbn;
 pub mod mel;
 pub mod model;
+pub mod onnx_fuse;
 pub mod post;
 
 use crate::grid::BeatGrid;
@@ -168,6 +169,28 @@ pub struct Analysis {
     pub confidence: post::Confidence,
 }
 
+/// Run post-processing on already-computed `logits`, `low_band`, and optional `kick_stem` low band.
+pub fn analyze_prepared(
+    logits: &model::Logits,
+    low: &[f32],
+    stem_mono: Option<Vec<f32>>,
+    sample_rate: u32,
+) -> Analysis {
+    let (stem, source) = match stem_mono {
+        None => (Vec::new(), KickSource::Mix),
+        Some(stem) => {
+            let stem = mel::low_band(&mel::log_mel_mono(&stem, sample_rate));
+            let fit = StemFit::measure(low, &stem);
+            match fit.check() {
+                Ok(()) => (stem, KickSource::Stem(fit)),
+                Err(why) => (Vec::new(), KickSource::StemRejected(fit, why)),
+            }
+        }
+    };
+    let (grid, confidence) = post::analyze_logits(logits, low, &stem, &post::Settings::default());
+    Analysis { grid, kick: source, confidence }
+}
+
 /// [`analyze_with_kick`], with the grid's [`post::Confidence`].
 pub fn analyze_full(samples: &[f32], sample_rate: u32, kick: impl FnOnce() -> Option<Vec<f32>> + Send) -> Analysis {
     let none = || Analysis { grid: None, kick: KickSource::Mix, confidence: post::Confidence::default() };
@@ -191,19 +214,7 @@ pub fn analyze_full(samples: &[f32], sample_rate: u32, kick: impl FnOnce() -> Op
             }
         };
         let low = mel::low_band(&spect);
-        let (stem, source) = match kick.join().ok().flatten() {
-            None => (Vec::new(), KickSource::Mix),
-            Some(stem) => {
-                let stem = mel::low_band(&mel::log_mel_mono(&stem, sample_rate));
-                let fit = StemFit::measure(&low, &stem);
-                match fit.check() {
-                    Ok(()) => (stem, KickSource::Stem(fit)),
-                    Err(why) => (Vec::new(), KickSource::StemRejected(fit, why)),
-                }
-            }
-        };
-        let (grid, confidence) = post::analyze_logits(&logits, &low, &stem, &post::Settings::default());
-        Analysis { grid, kick: source, confidence }
+        analyze_prepared(&logits, &low, kick.join().ok().flatten(), sample_rate)
     })
 }
 

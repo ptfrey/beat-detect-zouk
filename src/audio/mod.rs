@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use symphonia::core::audio::{Audio, GenericAudioBufferRef};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::FormatOptions;
@@ -12,10 +13,31 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
+/// Target sample rate for beat analysis (matches [`crate::grid::beat_ai::mel::SAMPLE_RATE`]).
+const ANALYSIS_SAMPLE_RATE: u32 = 22_050;
+
 /// Decoded interleaved stereo audio (`[L0, R0, L1, R1, ...]`).
 pub struct TrackAudio {
     pub samples: Vec<f32>,
     pub sample_rate: u32,
+}
+
+/// Decoded audio reduced directly to mono at 22 050 Hz for neural beat analysis, avoiding the
+/// intermediate full-rate stereo allocation (4x smaller memory footprint).
+pub struct AnalysisAudio {
+    pub mono_22k: Vec<f32>,
+    pub sample_rate: u32,
+    pub frames: usize,
+}
+
+impl AnalysisAudio {
+    pub fn duration_secs(&self) -> f64 {
+        if self.sample_rate == 0 {
+            0.0
+        } else {
+            self.frames as f64 / f64::from(self.sample_rate)
+        }
+    }
 }
 
 impl TrackAudio {
@@ -104,21 +126,35 @@ pub fn decode_file(path: &Path) -> Result<TrackAudio, String> {
         match decoder.decode(&packet) {
             Ok(audio_buf) => {
                 let frames = audio_buf.frames();
+                if frames == 0 {
+                    continue;
+                }
                 let channels = audio_buf.spec().channels().count().max(1);
-                let needed = audio_buf.samples_interleaved();
-                scratch.resize(needed, 0.0f32);
-                audio_buf.copy_to_slice_interleaved::<f32, _>(&mut scratch);
-
                 if sample_rate.is_none() {
                     sample_rate = Some(audio_buf.spec().rate());
                 }
 
-                for frame in 0..frames {
-                    let base = frame * channels;
-                    let l = scratch[base];
-                    let r = if channels >= 2 { scratch[base + 1] } else { l };
-                    samples.push(l);
-                    samples.push(r);
+                if channels == 2 {
+                    let old_len = samples.len();
+                    samples.resize(old_len + frames * 2, 0.0f32);
+                    audio_buf.copy_to_slice_interleaved::<f32, _>(&mut samples[old_len..]);
+                } else {
+                    let needed = audio_buf.samples_interleaved();
+                    scratch.resize(needed, 0.0f32);
+                    audio_buf.copy_to_slice_interleaved::<f32, _>(&mut scratch);
+                    samples.reserve(frames * 2);
+                    if channels == 1 {
+                        for &l in &scratch[..frames] {
+                            samples.push(l);
+                            samples.push(l);
+                        }
+                    } else {
+                        for frame in 0..frames {
+                            let base = frame * channels;
+                            samples.push(scratch[base]);
+                            samples.push(scratch[base + 1]);
+                        }
+                    }
                 }
             }
             Err(Error::DecodeError(_)) => continue,
@@ -136,6 +172,171 @@ pub fn decode_file(path: &Path) -> Result<TrackAudio, String> {
     }
 
     Ok(TrackAudio { samples, sample_rate })
+}
+
+/// Decode any audio file supported by `symphonia` directly into mono `f32` samples at 22 050 Hz,
+/// bit-identical to `mel::decimate(&decode_file(path)?.samples, sample_rate)`.
+pub fn decode_for_analysis(path: &Path) -> Result<AnalysisAudio, String> {
+    let file = File::open(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let mut format = symphonia::default::get_probe()
+        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+        .map_err(|e| format!("{}: {}", path.display(), e))?;
+
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or_else(|| format!("{}: no audio track", path.display()))?;
+
+    let track_id = track.id;
+    let cp = track
+        .codec_params
+        .as_ref()
+        .ok_or_else(|| format!("{}: missing codec parameters", path.display()))?;
+    let audio_cp = cp
+        .audio()
+        .ok_or_else(|| format!("{}: not an audio track", path.display()))?;
+
+    let mut sample_rate: Option<u32> = audio_cp.sample_rate;
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(audio_cp, &AudioDecoderOptions::default())
+        .map_err(|e| format!("{}: {}", path.display(), e))?;
+
+    let mut mono_22k: Vec<f32> = Vec::new();
+    if let (Some(frames), Some(rate)) = (track.num_frames, sample_rate)
+        && rate > 0
+    {
+        let est = (frames.saturating_mul(u64::from(ANALYSIS_SAMPLE_RATE)) / u64::from(rate)) as usize;
+        mono_22k.reserve(est + 1024);
+    }
+
+    let mut scratch: Vec<f32> = Vec::new();
+    let mut pkt_mono: Vec<f32> = Vec::new();
+    let mut total_frames: u64 = 0;
+    let mut pending_44k: Option<f32> = None;
+    let mut next_out_n: u64 = 0;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(Some(p)) => p,
+            Ok(None) => break,
+            Err(Error::ResetRequired) => break,
+            Err(e) => return Err(format!("{}: {}", path.display(), e)),
+        };
+
+        if packet.track_id != track_id {
+            continue;
+        }
+
+        match decoder.decode(&packet) {
+            Ok(audio_buf) => {
+                let frames = audio_buf.frames();
+                if frames == 0 {
+                    continue;
+                }
+                let rate = *sample_rate.get_or_insert_with(|| audio_buf.spec().rate());
+                if rate == 0 {
+                    total_frames += frames as u64;
+                    continue;
+                }
+
+                // Extract per-packet mono samples using zero-copy planar F32 fast path when possible.
+                let mono_slice: &[f32] = match audio_buf {
+                    GenericAudioBufferRef::F32(buf) => {
+                        let channels = buf.spec().channels().count().max(1);
+                        if channels == 1 {
+                            buf.plane(0).unwrap_or(&[])
+                        } else if let (Some(l), Some(r)) = (buf.plane(0), buf.plane(1)) {
+                            pkt_mono.clear();
+                            pkt_mono.extend(l.iter().zip(r.iter()).map(|(&a, &b)| 0.5 * (a + b)));
+                            &pkt_mono
+                        } else {
+                            pkt_mono.clear();
+                            &pkt_mono
+                        }
+                    }
+                    other => {
+                        let channels = other.spec().channels().count().max(1);
+                        let needed = other.samples_interleaved();
+                        scratch.resize(needed, 0.0f32);
+                        other.copy_to_slice_interleaved::<f32, _>(&mut scratch);
+                        pkt_mono.clear();
+                        if channels == 1 {
+                            pkt_mono.extend_from_slice(&scratch[..frames]);
+                        } else {
+                            pkt_mono.reserve(frames);
+                            for frame in 0..frames {
+                                let base = frame * channels;
+                                pkt_mono.push(0.5 * (scratch[base] + scratch[base + 1]));
+                            }
+                        }
+                        &pkt_mono
+                    }
+                };
+
+                match rate {
+                    ANALYSIS_SAMPLE_RATE => {
+                        mono_22k.extend_from_slice(mono_slice);
+                    }
+                    44_100 => {
+                        let mut idx = 0usize;
+                        if let Some(prev) = pending_44k.take() {
+                            mono_22k.push(0.5 * (prev + mono_slice[0]));
+                            idx = 1;
+                        }
+                        let rem = &mono_slice[idx..];
+                        let (pairs, tail) = rem.as_chunks::<2>();
+                        mono_22k.reserve(pairs.len());
+                        for &[a, b] in pairs {
+                            mono_22k.push(0.5 * (a + b));
+                        }
+                        if let Some(&last) = tail.first() {
+                            pending_44k = Some(last);
+                        }
+                    }
+                    other_rate => {
+                        let base = total_frames;
+                        let end = base + mono_slice.len() as u64;
+                        let rate_u64 = u64::from(other_rate);
+                        let target_u64 = u64::from(ANALYSIS_SAMPLE_RATE);
+                        loop {
+                            let src = next_out_n * rate_u64 / target_u64;
+                            if src >= end {
+                                break;
+                            }
+                            mono_22k.push(mono_slice[(src - base) as usize]);
+                            next_out_n += 1;
+                        }
+                    }
+                }
+                total_frames += mono_slice.len() as u64;
+            }
+            Err(Error::DecodeError(_)) => continue,
+            Err(Error::IoError(_)) => continue,
+            Err(Error::ResetRequired) => break,
+            Err(e) => return Err(format!("{}: {}", path.display(), e)),
+        }
+    }
+
+    let sample_rate =
+        sample_rate.ok_or_else(|| format!("{}: unknown sample rate", path.display()))?;
+
+    if total_frames == 0 {
+        return Err(format!("{}: no decoded frames", path.display()));
+    }
+
+    if sample_rate != ANALYSIS_SAMPLE_RATE && sample_rate != 44_100 && sample_rate > 0 {
+        let exact_out = (total_frames * u64::from(ANALYSIS_SAMPLE_RATE) / u64::from(sample_rate)) as usize;
+        mono_22k.truncate(exact_out);
+    }
+
+    Ok(AnalysisAudio { mono_22k, sample_rate, frames: total_frames as usize })
 }
 
 #[cfg(test)]
@@ -174,5 +375,46 @@ mod tests {
     fn missing_file_errors() {
         let path = std::env::temp_dir().join("beat_detect_does_not_exist_12345.wav");
         assert!(decode_file(&path).is_err());
+    }
+
+    #[test]
+    fn decode_for_analysis_matches_decode_and_decimate_bit_identically() {
+        use crate::grid::beat_ai::mel;
+        for (rate, channels, n) in [
+            (22_050u32, 1u16, 1500usize),
+            (22_050, 2, 1501),
+            (44_100, 1, 5003), // odd frame count crossing packet boundaries
+            (44_100, 2, 5003),
+            (48_000, 2, 5003),
+        ] {
+            let path = temp_path(&format!("ana_{rate}_{channels}"));
+            let spec = WavSpec {
+                channels,
+                sample_rate: rate,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut w = WavWriter::create(&path, spec).unwrap();
+            for i in 0..n {
+                let l = (i as f32 * 0.13).sin() * 0.6;
+                w.write_sample(l).unwrap();
+                if channels == 2 {
+                    let r = (i as f32 * 0.29).cos() * 0.4;
+                    w.write_sample(r).unwrap();
+                }
+            }
+            w.finalize().unwrap();
+
+            let full = decode_file(&path).unwrap();
+            let want = mel::decimate(&full.samples, full.sample_rate);
+            let fast = decode_for_analysis(&path).unwrap();
+            assert_eq!(fast.sample_rate, full.sample_rate, "{rate}/{channels}");
+            assert_eq!(fast.frames, full.frames(), "{rate}/{channels}");
+            assert_eq!(fast.mono_22k.len(), want.len(), "{rate}/{channels}");
+            for (k, (&a, &b)) in fast.mono_22k.iter().zip(&want).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{rate}/{channels} sample {k}: {a} vs {b}");
+            }
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

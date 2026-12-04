@@ -59,8 +59,13 @@ pub fn detect_grid_checked(
 
 /// VirtualDJ's kick stem of `path`, mono at the track's rate, when a `.vdjstems` file sits next to it.
 pub fn kick_stem(path: &Path, audio: &TrackAudio) -> Option<Vec<f32>> {
+    kick_stem_for(path, audio.sample_rate, audio.frames())
+}
+
+/// [`kick_stem`], given just the track's `sample_rate` and `frames` (no decoded mix buffer needed).
+pub fn kick_stem_for(path: &Path, sample_rate: u32, frames: usize) -> Option<Vec<f32>> {
     let file = stems::find_stems(path)?;
-    stems::decode_stem_mono(&file, stems::Stem::Kick, audio.sample_rate, audio.frames())
+    stems::decode_stem_mono(&file, stems::Stem::Kick, sample_rate, frames)
         .inspect_err(|e| eprintln!("kick stem: {e}"))
         .ok()
 }

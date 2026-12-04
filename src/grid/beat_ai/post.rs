@@ -584,19 +584,76 @@ fn steady_fit(
     // Search around the median interval and, when it lies further off, around the most common one too; the line
     // that puts the most beats within 25 ms wins. Either start alone fails somewhere: the median on a tracker that
     // wanders for long stretches, the most common interval on one that alternates between two frame steps.
+    //
+    // For each candidate period `p`, compute fractional phases `u[i] = (x[i] / p) mod 1` once, sort them with a
+    // circular wrap tail, and score all candidate anchors in one O(n) two-pointer sweep (preserving exact
+    // tie-breaking order).
     let common = common_period(&intervals);
     let starts = if (common / median - 1.0).abs() > 0.015 { vec![median, common] } else { vec![median] };
     let wrap = |v: f64| (v + 0.5).rem_euclid(1.0) - 0.5;
     let step = (n / 48).max(1);
+    let n_anchors = n.div_ceil(step);
+    let mut u = vec![0.0f64; n];
+    let mut su = Vec::with_capacity(n + 64);
+    let mut anchors: Vec<(f64, usize)> = Vec::with_capacity(n_anchors);
     let (mut best, mut period, mut anchor) = (0usize, median, x[0]);
     for p0 in starts {
         let mut p = p0 * 0.985;
         while p < p0 * 1.015 {
-            for &a in x.iter().step_by(step) {
-                let count = x.iter().filter(|&&t| (wrap((t - a) / p) * p).abs() < 0.025).count();
-                if count > best {
-                    (best, period, anchor) = (count, p, a);
+            let inv_p = 1.0 / p;
+            let tol = 0.025 * inv_p;
+            if 2.0 * tol >= 1.0 {
+                if n > best {
+                    (best, period, anchor) = (n, p, x[0]);
                 }
+                p += 0.00002;
+                continue;
+            }
+            for (dst, &t) in u.iter_mut().zip(&x) {
+                let q = t * inv_p;
+                let f = q - q.floor();
+                *dst = if f >= 1.0 { 0.0 } else { f };
+            }
+            su.clear();
+            su.extend_from_slice(&u);
+            su.sort_unstable_by(f64::total_cmp);
+            // Append wrapped copies of phases near 0 so any query window `(c - tol, c + tol)` is contiguous.
+            let wrap_limit = 2.0 * tol;
+            let base_len = su.len();
+            for i in 0..base_len {
+                let v = su[i];
+                if v >= wrap_limit {
+                    break;
+                }
+                su.push(v + 1.0);
+            }
+            anchors.clear();
+            for idx in (0..n).step_by(step) {
+                let ui = u[idx];
+                anchors.push((if ui < tol { ui + 1.0 } else { ui }, idx));
+            }
+            anchors.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+            let slen = su.len();
+            let (mut lo, mut hi) = (0usize, 0usize);
+            let (mut p_best, mut p_best_idx) = (0usize, usize::MAX);
+            for &(c, idx) in &anchors {
+                let low = c - tol;
+                let high = c + tol;
+                while lo < slen && su[lo] <= low {
+                    lo += 1;
+                }
+                while hi < slen && su[hi] < high {
+                    hi += 1;
+                }
+                let count = hi - lo;
+                if count > p_best || (count == p_best && idx < p_best_idx) {
+                    p_best = count;
+                    p_best_idx = idx;
+                }
+            }
+            if p_best > best {
+                (best, period, anchor) = (p_best, p, x[p_best_idx]);
             }
             p += 0.00002;
         }
@@ -793,15 +850,38 @@ fn find_jump(x: &[f64], period: f64, phase: f64) -> Option<Jump> {
     };
     let single = residuals(period).iter().filter(|r| r.abs() < ON_LINE).count();
     // (count, split, offset change, period)
+    // Maintain sorted `left = r[..k]` and `right = r[k..]` incrementally as `k` advances by 4, avoiding
+    // ~1,300 allocations and full re-sorts per track while staying bit-identical.
     let mut best = (single, 0usize, 0.0f64, period);
+    let mut left: Vec<f64> = Vec::with_capacity(n);
+    let mut right: Vec<f64> = Vec::with_capacity(n);
     for step in -4..=4 {
         let p = period * (1.0 + 0.0005 * f64::from(step));
         let r = residuals(p);
-        for k in (JUMP_SIDE..=n - JUMP_SIDE).step_by(4) {
-            let (count, change) = split(&r, k);
+        let mut k = JUMP_SIDE;
+        left.clear();
+        left.extend_from_slice(&r[..k]);
+        left.sort_unstable_by(f64::total_cmp);
+        right.clear();
+        right.extend_from_slice(&r[k..]);
+        right.sort_unstable_by(f64::total_cmp);
+        loop {
+            let (c1, o1) = densest(&left);
+            let (c2, o2) = densest(&right);
+            let count = c1 + c2;
             if count > best.0 {
-                best = (count, k, change, p);
+                best = (count, k, o2 - o1, p);
             }
+            if k + 4 > n - JUMP_SIDE {
+                break;
+            }
+            for &val in &r[k..k + 4] {
+                let lp = left.partition_point(|&v| v < val);
+                left.insert(lp, val);
+                let rp = right.partition_point(|&v| v < val);
+                right.remove(rp);
+            }
+            k += 4;
         }
     }
     let (count, mut k, _, p) = best;

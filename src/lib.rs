@@ -8,5 +8,5 @@ pub mod audio;
 pub mod grid;
 pub mod tags;
 
-pub use audio::{TrackAudio, TrackInfo, decode_file};
+pub use audio::{AnalysisAudio, TrackAudio, TrackInfo, decode_file, decode_for_analysis};
 pub use grid::{Anchor, BeatGrid, Doubt, GridSource, beat_ai, detect_grid, detect_grid_checked};

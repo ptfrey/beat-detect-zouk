@@ -8,6 +8,7 @@
 //! - beats: for every run of beat states on the best path, the frame of the highest activation in that run.
 
 use super::mel::FPS;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Frames per minute at 50 fps: interval (frames) = FRAMES_PER_MINUTE / bpm.
 const FRAMES_PER_MINUTE: f32 = 3000.0;
@@ -26,10 +27,13 @@ struct StateSpace {
     intervals: Vec<i32>,
     /// First state of each chain.
     first: Vec<usize>,
-    /// Chain of each state.
-    chain_of: Vec<usize>,
-    /// True for the beat states (position in the beat < 1/16).
-    is_beat: Vec<bool>,
+    /// Number of beat states at the start of each chain (`k < beat_len[c]`).
+    beat_len: Vec<usize>,
+    /// Total number of states across all chains.
+    total_states: usize,
+    /// Predecessors of each chain's first state: `(from_chain, log_prob)` in flat CSR layout.
+    trans_ranges: Vec<(usize, usize)>,
+    trans_entries: Vec<(usize, f32)>,
 }
 
 impl StateSpace {
@@ -37,95 +41,179 @@ impl StateSpace {
         let lo = round_half_away(FRAMES_PER_MINUTE / max_bpm).max(1);
         let hi = round_half_away(FRAMES_PER_MINUTE / min_bpm).max(lo);
         let intervals: Vec<i32> = (lo..=hi).collect();
-        let mut first = Vec::with_capacity(intervals.len());
-        let mut chain_of = Vec::new();
-        let mut is_beat = Vec::new();
-        for (c, &interval) in intervals.iter().enumerate() {
-            first.push(chain_of.len());
+        let n_chains = intervals.len();
+        let mut first = Vec::with_capacity(n_chains);
+        let mut beat_len = Vec::with_capacity(n_chains);
+        let mut total_states = 0usize;
+        for &interval in &intervals {
+            first.push(total_states);
+            let mut b = 0usize;
             for k in 0..interval {
-                chain_of.push(c);
-                is_beat.push((k as f32 / interval as f32) < 1.0 / OBSERVATION_LAMBDA);
+                if (k as f32 / interval as f32) < 1.0 / OBSERVATION_LAMBDA {
+                    b += 1;
+                } else {
+                    break;
+                }
             }
+            beat_len.push(b);
+            total_states += interval as usize;
         }
-        StateSpace { intervals, first, chain_of, is_beat }
+        let mut trans_ranges = Vec::with_capacity(n_chains);
+        let mut trans_entries = Vec::new();
+        for &to_interval in &intervals {
+            let start = trans_entries.len();
+            for (from_chain, &from_interval) in intervals.iter().enumerate() {
+                let ratio = to_interval as f32 / from_interval as f32;
+                let p = (-(ratio - 1.0).abs() * TRANSITION_LAMBDA).exp();
+                if p > TRANSITION_THRESHOLD {
+                    trans_entries.push((from_chain, p.ln()));
+                }
+            }
+            trans_ranges.push((start, trans_entries.len()));
+        }
+        StateSpace { intervals, first, beat_len, total_states, trans_ranges, trans_entries }
     }
 
     fn len(&self) -> usize {
-        self.chain_of.len()
+        self.total_states
     }
 }
 
-/// Predecessors of each first state: (from state, log probability).
-fn tempo_transitions(space: &StateSpace) -> Vec<Vec<(usize, f32)>> {
-    let mut into_first = vec![Vec::new(); space.intervals.len()];
-    for (from_chain, &from_interval) in space.intervals.iter().enumerate() {
-        let last = space.first[from_chain] + from_interval as usize - 1;
-        for (to_chain, &to_interval) in space.intervals.iter().enumerate() {
-            let ratio = to_interval as f32 / from_interval as f32;
-            let p = (-(ratio - 1.0).abs() * TRANSITION_LAMBDA).exp();
-            if p > TRANSITION_THRESHOLD {
-                into_first[to_chain].push((last, p.ln()));
-            }
-        }
+/// Cache `StateSpace` by `(min_bpm, max_bpm)` so repeated tracks reuse the precomputed transition table.
+fn cached_space(min_bpm: f32, max_bpm: f32) -> Arc<StateSpace> {
+    static CACHE: OnceLock<Mutex<Vec<((u32, u32), Arc<StateSpace>)>>> = OnceLock::new();
+    let key = (min_bpm.to_bits(), max_bpm.to_bits());
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, sp)) = guard.iter().find(|(k, _)| *k == key) {
+        return Arc::clone(sp);
     }
-    into_first
+    let sp = Arc::new(StateSpace::new(min_bpm, max_bpm));
+    if guard.len() < 16 {
+        guard.push((key, Arc::clone(&sp)));
+    }
+    sp
 }
 
 /// Beat times in seconds for `activations` (sigmoid of the beat logits, 50 fps) with tempo limited to
 /// min_bpm..=max_bpm. Empty when there are no frames or the path never enters a beat state.
+///
+/// Exploits the chain structure of the DBN: each tempo chain shifts right by 1 via an O(1) ring-buffer
+/// origin rotation (zero data movement), only the `beat_len` (~1-4) beat states per chain receive the
+/// observation difference `obs_beat - obs_other`, and backpointers are stored only for chain starts
+/// (`n_chains` entries per frame instead of `total_states`, ~38x less memory).
 pub fn track(activations: &[f32], min_bpm: f32, max_bpm: f32) -> Vec<f32> {
     let frames = activations.len();
     if frames == 0 {
         return Vec::new();
     }
-    let space = StateSpace::new(min_bpm, max_bpm);
+    let space = cached_space(min_bpm, max_bpm);
+    let n_chains = space.intervals.len();
     let states = space.len();
-    let into_first = tempo_transitions(&space);
-    let mut is_first = vec![usize::MAX; states];
-    for (c, &s) in space.first.iter().enumerate() {
-        is_first[s] = c;
-    }
 
-    let mut delta = vec![(1.0 / states as f32).ln(); states];
-    let mut next = vec![f32::NEG_INFINITY; states];
-    let mut back = vec![0u16; frames * states];
+    // Flat ring buffer holding all chains (~6.8 KB for 50-180 BPM -> stays in L1 cache).
+    let mut buf = vec![0.0f32; states];
+    let mut origin = vec![0usize; n_chains];
+    let mut last_scores = vec![0.0f32; n_chains];
+    let mut back = vec![0u16; frames * n_chains];
+
+    let intervals = &space.intervals;
+    let first = &space.first;
+    let beat_len = &space.beat_len;
+    let trans_ranges = &space.trans_ranges;
+    let trans_entries = &space.trans_entries;
+
     for (t, &a) in activations.iter().enumerate() {
         let a = a.min(1.0).max(MIN_ACTIVATION);
         let obs_beat = a.ln();
         let obs_other = ((1.0 - a) / (OBSERVATION_LAMBDA - 1.0)).ln();
-        let row = &mut back[t * states..(t + 1) * states];
-        for s in 0..states {
-            let obs = if space.is_beat[s] { obs_beat } else { obs_other };
-            let (mut best, mut arg) = (f32::NEG_INFINITY, 0usize);
-            if is_first[s] != usize::MAX {
-                for &(from, logp) in &into_first[is_first[s]] {
-                    let v = delta[from] + logp + obs;
-                    if best < v {
-                        best = v;
-                        arg = from;
-                    }
+        let finite_other = obs_other.is_finite();
+        let obs_diff = if finite_other { obs_beat - obs_other } else { 0.0 };
+
+        // Snapshot each chain's current last state before rotating origins.
+        for c in 0..n_chains {
+            let len = intervals[c] as usize;
+            let orig = origin[c];
+            let last_pos = if orig == 0 { len - 1 } else { orig - 1 };
+            last_scores[c] = buf[first[c] + last_pos];
+        }
+
+        let row = &mut back[t * n_chains..(t + 1) * n_chains];
+        for c in 0..n_chains {
+            let len = intervals[c] as usize;
+            let base = first[c];
+            let orig = origin[c];
+            let new_orig = if orig == 0 { len - 1 } else { orig - 1 };
+            origin[c] = new_orig;
+
+            let (ts, te) = trans_ranges[c];
+            let mut best = f32::NEG_INFINITY;
+            let mut arg = 0u16;
+            for &(from_c, logp) in &trans_entries[ts..te] {
+                let v = last_scores[from_c] + logp;
+                if best < v {
+                    best = v;
+                    arg = from_c as u16;
+                }
+            }
+            row[c] = arg;
+
+            let blen = beat_len[c];
+            if finite_other {
+                buf[base + new_orig] = best + obs_diff;
+                for k in 1..blen {
+                    let pos = new_orig + k;
+                    let pos = if pos >= len { pos - len } else { pos };
+                    buf[base + pos] += obs_diff;
                 }
             } else {
-                best = delta[s - 1] + obs;
-                arg = s - 1;
+                // a == 1.0: obs_other == -inf, so every non-beat state becomes -inf.
+                buf[base + new_orig] = best + obs_beat;
+                for k in 1..blen {
+                    let pos = new_orig + k;
+                    let pos = if pos >= len { pos - len } else { pos };
+                    buf[base + pos] += obs_beat;
+                }
+                for k in blen..len {
+                    let pos = new_orig + k;
+                    let pos = if pos >= len { pos - len } else { pos };
+                    buf[base + pos] = f32::NEG_INFINITY;
+                }
             }
-            next[s] = best;
-            row[s] = arg as u16;
         }
-        std::mem::swap(&mut delta, &mut next);
     }
 
-    // Backtrack from the first best final state.
-    let mut state = 0usize;
-    for s in 1..states {
-        if delta[s] > delta[state] {
-            state = s;
+    // Backtrack from the first best final state (in chain-then-position order, matching 0..states).
+    let mut best_val = f32::NEG_INFINITY;
+    let mut best_c = 0usize;
+    let mut best_k = 0usize;
+    for c in 0..n_chains {
+        let len = intervals[c] as usize;
+        let base = first[c];
+        let orig = origin[c];
+        for k in 0..len {
+            let pos = orig + k;
+            let pos = if pos >= len { pos - len } else { pos };
+            let v = buf[base + pos];
+            if v > best_val {
+                best_val = v;
+                best_c = c;
+                best_k = k;
+            }
         }
     }
+
     let mut beat_flags = vec![false; frames];
+    let (mut c, mut k) = (best_c, best_k);
     for t in (0..frames).rev() {
-        beat_flags[t] = space.is_beat[state];
-        state = back[t * states + state] as usize;
+        beat_flags[t] = k < beat_len[c];
+        if k > 0 {
+            k -= 1;
+        } else {
+            let prev_c = back[t * n_chains + c] as usize;
+            c = prev_c;
+            k = intervals[prev_c] as usize - 1;
+        }
     }
 
     // Runs of beat states: [start, end) pairs from the change points.
@@ -177,7 +265,14 @@ mod tests {
         assert_eq!(space.intervals.last(), Some(&50));
         assert_eq!(space.len(), (17..=50).sum::<i32>() as usize);
         // interval 17: positions 0 and 1/17 are < 1/16
-        assert_eq!(space.is_beat[..3], [true, true, false]);
+        assert_eq!(space.beat_len[0], 2);
+    }
+
+    #[test]
+    fn handles_saturated_activations_cleanly() {
+        let a = pulses(2000, 25.0, 10.0, 1.0, 0.0);
+        let beats = track(&a, 60.0, 180.0);
+        assert!(beats.len() >= 78, "{} beats", beats.len());
     }
 
     #[test]

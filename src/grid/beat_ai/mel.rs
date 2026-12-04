@@ -3,9 +3,10 @@
 //! reflect padding, magnitude divided by sqrt(1024), 128 Slaney mel bands over 30..11 000 Hz (unnormalised
 //! triangles), then `ln(1 + 1000 x)`.
 
-use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
+use rustfft::{Fft, FftPlanner};
 use std::f64::consts::PI;
+use std::sync::{Arc, OnceLock};
 
 pub const SAMPLE_RATE: u32 = 22_050;
 pub const N_FFT: usize = 1024;
@@ -105,55 +106,166 @@ fn mel_filters() -> Vec<f32> {
     fb
 }
 
+/// Precomputed FFT plan, periodic Hann window, and flattened sparse mel filterbank shared across
+/// all spectrogram calls.
+struct SpectPlan {
+    window: [f32; N_FFT],
+    fft: Arc<dyn Fft<f32>>,
+    scratch_len: usize,
+    filter_first: [usize; N_MELS],
+    filter_ranges: [(usize, usize); N_MELS],
+    filter_weights: Vec<f32>,
+}
+
+fn spect_plan() -> &'static SpectPlan {
+    static PLAN: OnceLock<SpectPlan> = OnceLock::new();
+    PLAN.get_or_init(|| {
+        // Periodic Hann window, scaled by 1 / sqrt(N_FFT) (torchaudio normalized="frame_length"; VirtualDJ's
+        // 1 / (sqrt(1024) * 65536) on 16-bit samples).
+        let scale = 1.0 / (N_FFT as f64).sqrt();
+        let window = std::array::from_fn(|n| {
+            ((0.5 - 0.5 * (2.0 * PI * n as f64 / N_FFT as f64).cos()) * scale) as f32
+        });
+        let fft = FftPlanner::<f32>::new().plan_fft_forward(N_FFT);
+        let scratch_len = fft.get_inplace_scratch_len();
+        let sparse = sparse_filters();
+        let mut filter_first = [0usize; N_MELS];
+        let mut filter_ranges = [(0usize, 0usize); N_MELS];
+        let mut filter_weights = Vec::with_capacity(N_BINS * 2);
+        for (m, (first, weights)) in sparse.into_iter().enumerate() {
+            let start = filter_weights.len();
+            filter_weights.extend_from_slice(&weights);
+            filter_first[m] = first;
+            filter_ranges[m] = (start, filter_weights.len());
+        }
+        SpectPlan { window, fft, scratch_len, filter_first, filter_ranges, filter_weights }
+    })
+}
+
+#[inline]
+fn reflect_sample(audio: &[f32], i: isize) -> f32 {
+    let len = audio.len() as isize;
+    if len == 1 {
+        return audio[0];
+    }
+    let mut j = i;
+    while j < 0 || j >= len {
+        if j < 0 {
+            j = -j;
+        }
+        if j >= len {
+            j = 2 * (len - 1) - j;
+        }
+    }
+    audio[j as usize]
+}
+
+#[inline]
+fn apply_mel_row(plan: &SpectPlan, mag: &[f32; N_BINS], row: &mut [f32]) {
+    let weights_all = &plan.filter_weights;
+    for m in 0..N_MELS {
+        let first = plan.filter_first[m];
+        let (ws, we) = plan.filter_ranges[m];
+        let w = &weights_all[ws..we];
+        let x = &mag[first..first + w.len()];
+        let mut energy = 0.0f32;
+        for (&wi, &xi) in w.iter().zip(x.iter()) {
+            energy += wi * xi;
+        }
+        row[m] = (LOG_MULTIPLIER * energy).ln_1p();
+    }
+}
+
 /// Log-mel spectrogram of mono `audio` at 22 050 Hz.
+///
+/// Packs two real STFT frames per complex FFT (`z = x + i*y`) to halve FFT work, uses direct slice
+/// indexing on interior frames, and caches the FFT plan, Hann window, and flat sparse filterbank.
 pub fn spectrogram(audio: &[f32]) -> Vec<f32> {
     let frames = frame_count(audio.len());
     if frames == 0 {
         return Vec::new();
     }
-    // Periodic Hann window, scaled by 1 / sqrt(N_FFT) (torchaudio normalized="frame_length"; VirtualDJ's
-    // 1 / (sqrt(1024) * 65536) on 16-bit samples).
-    let scale = 1.0 / (N_FFT as f64).sqrt();
-    let window: Vec<f32> =
-        (0..N_FFT).map(|n| ((0.5 - 0.5 * (2.0 * PI * n as f64 / N_FFT as f64).cos()) * scale) as f32).collect();
-    let filters = sparse_filters();
-    let fft = FftPlanner::<f32>::new().plan_fft_forward(N_FFT);
+    let plan = spect_plan();
+    let window = &plan.window;
     let pad = N_FFT / 2;
     let len = audio.len() as isize;
-    // Reflect padding (no edge repeat), as torch.stft(center=True, pad_mode="reflect").
-    let sample = |i: isize| -> f32 {
-        let mut j = i;
-        if len == 1 {
-            return audio[0];
-        }
-        while j < 0 || j >= len {
-            if j < 0 {
-                j = -j;
-            }
-            if j >= len {
-                j = 2 * (len - 1) - j;
-            }
-        }
-        audio[j as usize]
-    };
-    let mut buf = vec![Complex::new(0.0f32, 0.0); N_FFT];
-    let mut mag = vec![0.0f32; N_BINS];
+
+    let mut buf = [Complex::new(0.0f32, 0.0); N_FFT];
+    let mut scratch = vec![Complex::new(0.0f32, 0.0); plan.scratch_len];
+    let mut mag_a = [0.0f32; N_BINS];
+    let mut mag_b = [0.0f32; N_BINS];
     let mut out = vec![0.0f32; frames * N_MELS];
-    for f in 0..frames {
-        let start = (f * HOP) as isize - pad as isize;
-        for (n, slot) in buf.iter_mut().enumerate() {
-            *slot = Complex::new(sample(start + n as isize) * window[n], 0.0);
+
+    let mut f = 0usize;
+    while f + 1 < frames {
+        let start_a = (f * HOP) as isize - pad as isize;
+        let start_b = ((f + 1) * HOP) as isize - pad as isize;
+        if start_a >= 0 && start_b + N_FFT as isize <= len {
+            let sa = &audio[start_a as usize..start_a as usize + N_FFT];
+            let sb = &audio[start_b as usize..start_b as usize + N_FFT];
+            for n in 0..N_FFT {
+                let w = window[n];
+                buf[n] = Complex::new(sa[n] * w, sb[n] * w);
+            }
+        } else {
+            for n in 0..N_FFT {
+                let w = window[n];
+                let a = if start_a >= 0 && start_a + N_FFT as isize <= len {
+                    audio[start_a as usize + n]
+                } else {
+                    reflect_sample(audio, start_a + n as isize)
+                };
+                let b = if start_b >= 0 && start_b + N_FFT as isize <= len {
+                    audio[start_b as usize + n]
+                } else {
+                    reflect_sample(audio, start_b + n as isize)
+                };
+                buf[n] = Complex::new(a * w, b * w);
+            }
         }
-        fft.process(&mut buf);
-        for (m, c) in mag.iter_mut().zip(&buf) {
-            *m = c.norm();
+
+        plan.fft.process_with_scratch(&mut buf, &mut scratch);
+
+        mag_a[0] = buf[0].re.abs();
+        mag_b[0] = buf[0].im.abs();
+        mag_a[N_FFT / 2] = buf[N_FFT / 2].re.abs();
+        mag_b[N_FFT / 2] = buf[N_FFT / 2].im.abs();
+        for k in 1..N_FFT / 2 {
+            let a = buf[k];
+            let b = buf[N_FFT - k];
+            let xa_re = a.re + b.re;
+            let xa_im = a.im - b.im;
+            let xb_re = a.im + b.im;
+            let xb_im = b.re - a.re;
+            mag_a[k] = 0.5 * (xa_re * xa_re + xa_im * xa_im).sqrt();
+            mag_b[k] = 0.5 * (xb_re * xb_re + xb_im * xb_im).sqrt();
         }
-        let row = &mut out[f * N_MELS..(f + 1) * N_MELS];
-        for (value, (first, weights)) in row.iter_mut().zip(&filters) {
-            let energy: f32 = weights.iter().zip(&mag[*first..]).map(|(w, x)| w * x).sum();
-            *value = (LOG_MULTIPLIER * energy).ln_1p();
-        }
+
+        apply_mel_row(plan, &mag_a, &mut out[f * N_MELS..(f + 1) * N_MELS]);
+        apply_mel_row(plan, &mag_b, &mut out[(f + 1) * N_MELS..(f + 2) * N_MELS]);
+        f += 2;
     }
+
+    if f < frames {
+        let start = (f * HOP) as isize - pad as isize;
+        if start >= 0 && start + N_FFT as isize <= len {
+            let sa = &audio[start as usize..start as usize + N_FFT];
+            for n in 0..N_FFT {
+                buf[n] = Complex::new(sa[n] * window[n], 0.0);
+            }
+        } else {
+            for n in 0..N_FFT {
+                buf[n] = Complex::new(reflect_sample(audio, start + n as isize) * window[n], 0.0);
+            }
+        }
+        plan.fft.process_with_scratch(&mut buf, &mut scratch);
+        for k in 0..N_BINS {
+            let c = buf[k];
+            mag_a[k] = (c.re * c.re + c.im * c.im).sqrt();
+        }
+        apply_mel_row(plan, &mag_a, &mut out[f * N_MELS..(f + 1) * N_MELS]);
+    }
+
     out
 }
 

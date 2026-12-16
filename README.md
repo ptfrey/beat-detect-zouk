@@ -6,20 +6,20 @@ Works on **macOS (Apple Silicon & Intel)**, **Windows**, and **Linux**.
 
 ## What's inside
 
-- **`src/`** — Pure-Rust audio decoding (`symphonia`), 50 fps 128-band Slaney log-mel spectrogram (`rustfft`), windowed Beat This! ONNX inference (`ort` with in-memory SDPA → `MultiHeadAttention` fusion), **CASM (30–300 BPM)** beat/downbeat decoder with parabolic sub-frame peak refinement, and **Dual-Mode BeatGrid** post-processing:
+- **`src/`** — Pure-Rust single-pass audio decoding (`symphonia`), 50 fps 128-band Slaney log-mel spectrogram (`rustfft`), windowed Beat This! ONNX inference (`ort` with backend-tailored in-memory graph fusion via [`onnx_fuse`](src/grid/beat_ai/onnx_fuse.rs)), **CASM (30–300 BPM)** beat/downbeat decoder with parabolic sub-frame peak refinement, and **Dual-Mode BeatGrid** post-processing:
   - Constant-tempo linear fitting (circular-phase-anchored two-pass outlier-rejected least squares) with audio-verified `0.5`-BPM snapping.
   - High-certainty **mid-song bar-flip** detection (4-state logit Viterbi + two-sided certainty validation + exact boundary refinement).
   - **Dynamic tempo map** mode for drifting/live tracks (coherent-drift routing + O(1) prefix-sum DP + continuous piecewise-linear tridiagonal spline).
   - **Kick-weighted sparse sub-frame transient snapping** (±8 ms, SNR-gated).
-  - **Full-song 3-scale Foote checkerboard macro-structural Bar-1 tie-breaker** (`S0` ↔ `S2`) and fast **6/8 / 12/8 triple-subdivision** detection.
+  - **Full-song 3-scale Rank-1 Foote checkerboard macro-structural Bar-1 tie-breaker** (`S0` ↔ `S2`) and fast **6/8 / 12/8 triple-subdivision** detection.
   - Unsupervised neural coherence & plain-English confidence/doubt reporting.
-- **`models/beat_this_zouk_v3_full.onnx`** — Beat This! Zouk v3 ONNX model (opset 17, static `[1, 1500, 128]` for full CoreML + DirectML SDPA fusion).
-- **`web/`** — Interactive waveform & beatgrid review UI (`index.html` + zero-dependency Python 3 `server.py`) with playback, metronome, grid shifting, mid-song bar-flip markers/jumps, steady-BPM override testing toolbar, kick marking, CSV export, and automatic persistence to `web/marks.json`.
+- **`models/beat_this_zouk_v3_full.onnx`** — Beat This! Zouk v3 ONNX model (pure standard opset 17, 652 nodes with pre-folded RoPE/scale constants and static `[1, 1500, 128]` shapes for full CoreML MLProgram + DirectML single-node fusion).
+- **`web/`** — Interactive waveform & beatgrid review UI (`index.html` + zero-dependency Python 3 `server.py` with HTTP `Range` streaming and cached marks) with playback, metronome, grid shifting, mid-song bar-flip markers/jumps, steady-BPM override testing toolbar, kick marking, CSV export, and automatic persistence to `web/marks.json`.
 
 ### Hardware acceleration
 - **macOS**: Uses ONNX Runtime **CoreML** execution provider automatically (falls back to CPU if unavailable).
-- **Windows**: Uses ONNX Runtime **DirectML** execution provider automatically (falls back to CPU if unavailable).
-- **Linux**: Uses ONNX Runtime **CPU** execution provider.
+- **Windows**: Uses ONNX Runtime **DirectML** execution provider automatically with in-memory FP16 zero-transpose MHA + `SimplifiedLayerNormalization` single-node fusion and cross-track `B=4` batching (falls back to FP32 DirectML or CPU if unavailable; set `BEAT_DETECT_FP32=1` to force FP32 on DirectML).
+- **Linux**: Uses ONNX Runtime **CPU** execution provider with in-memory fused `QKV+Gates` + `RotaryEmbedding` + `MultiHeadAttention` + `SkipSimplifiedLayerNormalization` + `BiasGelu` and window-level multi-session scheduling.
 - Pass `--cpu` (or set `BEAT_DETECT_CPU=1`) on any OS to force CPU inference.
 
 ## Requirements

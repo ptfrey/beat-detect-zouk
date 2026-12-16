@@ -438,11 +438,31 @@ function vdjBeats(t) {
   for (let n = Math.ceil(-a / spb); a + n * spb <= t.duration; n++) out.push([a + n * spb, ((n % 4) + 4) % 4]);
   return (t._vdjBeats = out);
 }
-function beats() { return gridFor(tracks[cur], m()); }
-function firstDownbeat() { return firstDownbeatFor(tracks[cur], m()); }
+let _cachedGridKey = null, _cachedGrid = null, _cachedFlips = null, _cachedFirstDb = null;
+function invalidateGridCache() { _cachedGridKey = null; _cachedGrid = null; _cachedFlips = null; _cachedFirstDb = null; }
+function _ensureCurGrid() {
+  if (cur < 0 || !tracks[cur]) return [];
+  const t = tracks[cur], s = m();
+  const k = `${cur}|${s.shiftMs || 0}|${s.beatShift || 0}|${s.overrideSteady ? 1 : 0}|${s.overrideBpm ?? ''}|${s.overrideAnchor ?? ''}|${s.overrideBpb ?? ''}|${Array.isArray(s.flips) ? s.flips.join(',') : ''}`;
+  if (_cachedGridKey !== k) {
+    _cachedGridKey = k;
+    _cachedGrid = gridFor(t, s);
+    const bs = s.beatShift || 0;
+    const b = _cachedGrid.find(([, , n]) => n === bs) || _cachedGrid.find(([, bar]) => bar === 0);
+    _cachedFirstDb = b ? b[0] : null;
+    _cachedFlips = null;
+  }
+  return _cachedGrid;
+}
+function beats() { return _ensureCurGrid(); }
+function firstDownbeat() { _ensureCurGrid(); return _cachedFirstDb; }
 function barFlips(t = tracks[cur], s = m()) {
   if (!t) return [];
-  const g = gridFor(t, s);
+  if (t === tracks[cur] && s === m()) {
+    _ensureCurGrid();
+    if (_cachedFlips !== null) return _cachedFlips;
+  }
+  const g = (t === tracks[cur] && s === m()) ? _ensureCurGrid() : gridFor(t, s);
   const found = [];
   for (const b of g) {
     if (b[4]) found.push(b[4]);
@@ -458,7 +478,39 @@ function barFlips(t = tracks[cur], s = m()) {
     }
   }
   found.sort((a, b) => a.time - b.time);
+  if (t === tracks[cur] && s === m()) _cachedFlips = found;
   return found;
+}
+function autoFlipCount(t) {
+  if (t._autoFlipCount != null) return t._autoFlipCount;
+  let cnt = 0;
+  if (t.mode === 'linear_bar_flip' && Array.isArray(t.beatgrid) && t.beatgrid.length >= 2) {
+    cnt = t.beatgrid.length - 1;
+  } else if (Array.isArray(t.beats) && t.beats.length) {
+    const bpb = t.beats_per_bar || 4;
+    let lastDb = -1;
+    for (let i = 0; i < t.beats.length; i++) {
+      if (t.beats[i][1] === 0) {
+        if (lastDb >= 0 && (i - lastDb) !== bpb) cnt++;
+        lastDb = i;
+      }
+    }
+  }
+  return (t._autoFlipCount = cnt);
+}
+function quickFlipCount(t, s) {
+  const u = Array.isArray(s?.flips) ? s.flips.length : 0;
+  if (s?.overrideSteady) return u;
+  return u > 0 ? barFlips(t, s).length : autoFlipCount(t);
+}
+function lowerBoundTime(arr, target) {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid][0] < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 const now = () => playing ? playOffset + (ctx.currentTime - playStart) : playOffset;
 const fmt = (s) => {
@@ -490,19 +542,36 @@ function step(d) {
 }
 
 function renderList() {
-  $('items').innerHTML = '';
+  const listEl = $('items');
+  listEl.innerHTML = '';
   $('onlyCheck').classList.toggle('on', onlyCheck);
-  $('onlyCheck').textContent = `Unsure only (${tracks.filter(unsure).length})`;
+  let unsureTotal = 0;
+  const setStats = new Map();
+  for (let i = 0; i < tracks.length; i++) {
+    const t = tracks[i];
+    const u = unsure(t);
+    if (u) unsureTotal++;
+    if (t.set) {
+      let st = setStats.get(t.set);
+      if (!st) { st = { total: 0, done: 0, unsure: 0, hasConf: false }; setStats.set(t.set, st); }
+      st.total++;
+      const sx = marks[t.file];
+      if (sx && sx.bpm && sx.grid) st.done++;
+      if (t.confidence) st.hasConf = true;
+      if (u) st.unsure++;
+    }
+  }
+  $('onlyCheck').textContent = `Unsure only (${unsureTotal})`;
+  const frag = document.createDocumentFragment();
   let lastSet;
   tracks.forEach((t, i) => {
     if (!shown(i)) return;
     if (t.set && t.set !== lastSet) {
       const h = document.createElement('div');
       h.className = 'group';
-      const inSet = tracks.filter(x => x.set === t.set);
-      const doneCnt = inSet.filter(x => { const sx = marks[x.file]; return sx && sx.bpm && sx.grid; }).length;
-      h.textContent = `${t.set} (${doneCnt}/${inSet.length} done${inSet.some(x => x.confidence) ? `, ${inSet.filter(unsure).length} unsure` : ''})`;
-      $('items').appendChild(h);
+      const st = setStats.get(t.set);
+      h.textContent = `${t.set} (${st.done}/${st.total} done${st.hasConf ? `, ${st.unsure} unsure` : ''})`;
+      frag.appendChild(h);
     }
     lastSet = t.set;
     const s = marks[t.file] || {};
@@ -514,7 +583,7 @@ function renderList() {
     const r = ratio(t.bpm, t.tag_bpm);
     const ds = doubts(t);
     const tip = ds.map(d => d.text).join('\n').replace(/"/g, '&quot;');
-    const flCnt = barFlips(t, s).length;
+    const flCnt = quickFlipCount(t, s);
     const flags = (ds.length ? ` <span class="flag check" title="${tip}">check ${ds.some(d => d.about === 'bar') ? 'the 1' : 'beats'}${ds.length > 1 ? ' +' + (ds.length - 1) : ''}</span>` : '') +
       (flCnt ? ` <span class="flag flip" title="${flCnt} irregular downbeat / bar flip(s)">${flCnt > 1 ? flCnt + ' flips' : 'flip'}</span>` : '') +
       (t.steady === false ? ' <span class="flag var">variable tempo</span>' : '') +
@@ -524,8 +593,9 @@ function renderList() {
       <span class="st ${issue ? 'issue' : auto ? 'auto' : done ? 'done' : ''}"${auto ? ' title="Auto-approved from spot-checked sure batch"' : ''}>${issue ? 'issue' : auto ? 'auto-ok' : done ? 'checked' : 'todo'}</span>`;
     el.querySelector('.name').textContent = t.title && t.artist ? `${t.artist} – ${t.title}` : t.file;
     el.onclick = () => select(i);
-    $('items').appendChild(el);
+    frag.appendChild(el);
   });
+  listEl.appendChild(frag);
 }
 
 function renderInfo() {
@@ -630,11 +700,11 @@ function confidenceRow(t) {
   return `<div class="wide doubtrow"><span>Check</span><ul>${c.doubts.map(d => `<li>${esc(d.text)}</li>`).join('')}</ul><div class="nums">${esc(nums.join(' · '))}</div></div>`;
 }
 
-function changed() { delete m().autoApproved; save(); renderInfo(); renderList(); draw(); }
+function changed() { delete m().autoApproved; invalidateGridCache(); save(); renderInfo(); renderList(); draw(); }
 
 async function select(i) {
   stop();
-  cur = i; playOffset = 0; buffer = null; overviewPeaks = null; ovZoom = Infinity; anchor = 0.35; ovAnchor = 0.5;
+  cur = i; invalidateGridCache(); playOffset = 0; buffer = null; overviewPeaks = null; ovZoom = Infinity; anchor = 0.35; ovAnchor = 0.5;
   try { localStorage.setItem('gridcheck.last', tracks[i].file); } catch (e) {}
   renderList(); renderInfo(); draw();
   const token = ++decodeToken;
@@ -676,7 +746,8 @@ function setupCanvas(c) {
   const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
   return [g, w, h];
 }
-const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const _cssCache = Object.create(null);
+const css = (v) => _cssCache[v] || (_cssCache[v] = getComputedStyle(document.documentElement).getPropertyValue(v).trim());
 
 // Where the playhead sits in each view, as a fraction of its width. The views follow the playhead at this
 // fraction; zooming changes it so that the time under the mouse stays put (it may leave 0..1 while paused).
@@ -716,8 +787,10 @@ function draw() {
   }
   const fd = firstDownbeat();
   const grid = beats();
-  for (const [time, bar, , extra, flipInfo] of grid) {
-    if (time < t0 || time > t0 + zoom) continue;
+  const tEnd = t0 + zoom;
+  for (let gi = lowerBoundTime(grid, t0); gi < grid.length; gi++) {
+    const [time, bar, , extra, flipInfo] = grid[gi];
+    if (time > tEnd) break;
     const x = (time - t0) * pps;
     const first = fd != null && Math.abs(time - fd) < 1e-6;
     const isFlip = !!flipInfo;
@@ -794,8 +867,11 @@ function draw() {
     }
   }
   if (ol < dur) { // beat lines once zoomed in far enough to tell them apart
-    for (const [time, bar, , , flipInfo] of grid) {
-      if (time < os || time > os + ol || (bar !== 0 && !flipInfo && ol > 40)) continue;
+    const oEnd = os + ol;
+    for (let gi = lowerBoundTime(grid, os); gi < grid.length; gi++) {
+      const [time, bar, , , flipInfo] = grid[gi];
+      if (time > oEnd) break;
+      if (bar !== 0 && !flipInfo && ol > 40) continue;
       o.fillStyle = flipInfo ? css('--flip') : bar === 0 ? css('--down') : css('--beat');
       o.fillRect(ox(time), 0, flipInfo ? 2 : 1, oh);
     }
@@ -845,8 +921,10 @@ function scheduleClicks() {
   if (!playing || !metronome) return;
   const horizon = now() + 0.15;
   const bpb = (m().overrideSteady && m().overrideBpb) ? Number(m().overrideBpb) : (tracks[cur]?.beats_per_bar || 4);
-  for (const [time, bar] of beats()) {
-    if (time < nextClick || time >= horizon) continue;
+  const g = beats();
+  for (let gi = lowerBoundTime(g, nextClick); gi < g.length; gi++) {
+    const [time, bar] = g[gi];
+    if (time >= horizon) break;
     const at = playStart + (time - playOffset);
     if (at < ctx.currentTime) continue;
     const osc = ctx.createOscillator(), gain = ctx.createGain();

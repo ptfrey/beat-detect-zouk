@@ -17,7 +17,6 @@ import functools
 import json
 import mimetypes
 import os
-import shutil
 import sys
 import threading
 import time
@@ -31,7 +30,9 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_GRIDS_FILE = ROOT / "grids.json"
 DEFAULT_MARKS_FILE = ROOT / "marks.json"
 MAX_BODY_BYTES = 16 * 1024 * 1024
+STREAM_CHUNK_BYTES = 256 * 1024
 _LOCK = threading.Lock()
+_MARKS_CACHE: dict[Path, tuple[tuple[int, int] | None, dict[str, dict]]] = {}
 
 
 def _has_mark_data(mark: object) -> bool:
@@ -55,18 +56,34 @@ def _should_keep(mark: object) -> bool:
     return isinstance(mark, dict) and (_has_mark_data(mark) or mark.get("updatedAt") is not None)
 
 
+def _marks_stat(marks_file: Path) -> tuple[int, int] | None:
+    try:
+        st = marks_file.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def _load_marks_locked(marks_file: Path) -> dict[str, dict]:
-    if not marks_file.is_file():
+    sig = _marks_stat(marks_file)
+    cached = _MARKS_CACHE.get(marks_file)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    if sig is None:
+        _MARKS_CACHE[marks_file] = (None, {})
         return {}
     try:
         data = json.loads(marks_file.read_text(encoding="utf-8"))
     except Exception:
         return {}
+    parsed: dict[str, dict] = {}
     if isinstance(data, dict):
         if "marks" in data and isinstance(data["marks"], dict) and len(data) <= 3:
-            return {k: v for k, v in data["marks"].items() if isinstance(k, str) and isinstance(v, dict)}
-        return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict)}
-    return {}
+            parsed = {k: v for k, v in data["marks"].items() if isinstance(k, str) and isinstance(v, dict)}
+        else:
+            parsed = {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict)}
+    _MARKS_CACHE[marks_file] = (sig, parsed)
+    return parsed
 
 
 def _save_marks_locked(marks_file: Path, marks: dict[str, dict]) -> None:
@@ -79,6 +96,7 @@ def _save_marks_locked(marks_file: Path, marks: dict[str, dict]) -> None:
     for attempt in range(5):
         try:
             os.replace(tmp, marks_file)
+            _MARKS_CACHE[marks_file] = (_marks_stat(marks_file), marks)
             return
         except PermissionError:
             if attempt == 4:
@@ -168,24 +186,68 @@ class BeatCheckHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _serve_file(self, path: Path) -> None:
+    def _serve_file(self, path: Path, cacheable: bool = False) -> None:
+        try:
+            st = path.stat()
+        except OSError:
+            self.send_error(HTTPStatus.NOT_FOUND, "File not found")
+            return
         if not path.is_file():
             self.send_error(HTTPStatus.NOT_FOUND, "File not found")
             return
         ctype, _ = mimetypes.guess_type(str(path))
-        size = path.stat().st_size
-        self.send_response(HTTPStatus.OK)
+        size = st.st_size
+        range_hdr = self.headers.get("Range")
+        start, end = 0, size - 1
+        status = HTTPStatus.OK
+        if range_hdr and range_hdr.startswith("bytes=") and size > 0:
+            spec = range_hdr[len("bytes=") :].split(",", 1)[0].strip()
+            parts = spec.split("-", 1)
+            if len(parts) == 2:
+                try:
+                    if parts[0] == "":
+                        suffix = int(parts[1])
+                        start = max(0, size - suffix)
+                    else:
+                        start = int(parts[0])
+                        end = int(parts[1]) if parts[1] else size - 1
+                    if 0 <= start <= end < size:
+                        status = HTTPStatus.PARTIAL_CONTENT
+                    else:
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.end_headers()
+                        return
+                except ValueError:
+                    start, end = 0, size - 1
+        length = (end - start + 1) if size > 0 else 0
+        self.send_response(status)
         self.send_header("Content-Type", ctype or "application/octet-stream")
-        self.send_header("Content-Length", str(size))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if status == HTTPStatus.PARTIAL_CONTENT:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        if cacheable:
+            self.send_header("Cache-Control", "private, max-age=3600")
         self.end_headers()
+        if length <= 0:
+            return
         with open(path, "rb") as fh:
-            shutil.copyfileobj(fh, self.wfile)
+            if start:
+                fh.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = fh.read(min(STREAM_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
 
     def do_GET(self) -> None:
         req_path = urlparse(self.path).path
         if req_path == "/api/marks":
             with _LOCK:
-                marks = _load_marks_locked(self.marks_file)
+                marks = dict(_load_marks_locked(self.marks_file))
             self._send_json(
                 HTTPStatus.OK,
                 {"ok": True, "marks": marks, "count": len(marks), "file": str(self.marks_file.name)},
@@ -202,11 +264,11 @@ class BeatCheckHandler(SimpleHTTPRequestHandler):
             if name and "/" not in name and "\\" not in name and name not in (".", ".."):
                 local_copy = ROOT / "audio" / name
                 if local_copy.is_file():
-                    self._serve_file(local_copy)
+                    self._serve_file(local_copy, cacheable=True)
                     return
                 mapped = self.audio_index.lookup(name)
                 if mapped is not None and mapped.is_file():
-                    self._serve_file(mapped)
+                    self._serve_file(mapped, cacheable=True)
                     return
             self.send_error(HTTPStatus.NOT_FOUND, "Audio file not found")
             return

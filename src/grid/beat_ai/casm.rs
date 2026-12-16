@@ -181,6 +181,15 @@ pub fn minimal_peak_pick(
         return (Vec::new(), Vec::new());
     }
     let b_max = max_pool1d_7(beat_logits);
+    minimal_peak_pick_with_bmax(beat_logits, &b_max, downbeat_logits, fps)
+}
+
+fn minimal_peak_pick_with_bmax(
+    beat_logits: &[f32],
+    b_max: &[f32],
+    downbeat_logits: &[f32],
+    fps: f64,
+) -> (Vec<f64>, Vec<f64>) {
     let d_max = max_pool1d_7(downbeat_logits);
 
     let b_raw: Vec<usize> = (0..beat_logits.len())
@@ -344,6 +353,139 @@ fn local_autocorr_tau_margin(
     (tau, margin)
 }
 
+#[inline]
+fn extract_tau_margin_from_ac<F>(
+    seg_len: usize,
+    min_lag: usize,
+    max_lag: usize,
+    fps: f64,
+    ac0: f64,
+    n_fft: usize,
+    ac_at: F,
+) -> (f64, f64)
+where
+    F: Fn(usize) -> f64,
+{
+    let inv_ac0 = if ac0 > 0.0 { 1.0 / ac0 } else { 1.0 / n_fft as f64 };
+    let hi_lag = max_lag.min(seg_len - 1);
+    if hi_lag < min_lag + 2 {
+        return (0.65 * fps, 0.0);
+    }
+    let slice_len = hi_lag - min_lag + 1;
+
+    let mut best_rel = 0usize;
+    let mut q_star = f64::NEG_INFINITY;
+    for r in 0..slice_len {
+        let val = ac_at(min_lag + r) * inv_ac0;
+        if val > q_star {
+            q_star = val;
+            best_rel = r;
+        }
+    }
+
+    let mut q_alt = f64::NEG_INFINITY;
+    let mut has_comp = false;
+    for r in 0..slice_len {
+        if r.abs_diff(best_rel) > 2 {
+            let val = ac_at(min_lag + r) * inv_ac0;
+            if val > q_alt {
+                q_alt = val;
+            }
+            has_comp = true;
+        }
+    }
+    if !has_comp {
+        q_alt = 0.0;
+    }
+
+    let tau = (min_lag + best_rel) as f64;
+    let margin = ((q_star - q_alt.max(0.0)) / q_star.max(1e-6)).clamp(0.0, 1.0);
+    (tau, margin)
+}
+
+/// Compute local autocorrelation tau and margin for TWO real segments of length `<= 512` using
+/// ONE 1024-point forward FFT and ONE 1024-point inverse FFT (`z = x + i*y`), halving FFT work.
+fn local_autocorr_pair_1024(
+    seg_a: &[f64],
+    seg_b: &[f64],
+    min_lag: usize,
+    max_lag: usize,
+    fps: f64,
+    fft_buf: &mut Vec<Complex<f64>>,
+    fft_scratch: &mut Vec<Complex<f64>>,
+) -> ((f64, f64), (f64, f64)) {
+    const N_FFT: usize = 1024;
+    let len_a = seg_a.len();
+    let len_b = seg_b.len();
+    let mean_a = seg_a.iter().sum::<f64>() / len_a as f64;
+    let mean_b = seg_b.iter().sum::<f64>() / len_b as f64;
+    let mut en_a = 0.0f64;
+    for &v in seg_a {
+        let d = v - mean_a;
+        en_a += d * d;
+    }
+    let mut en_b = 0.0f64;
+    for &v in seg_b {
+        let d = v - mean_b;
+        en_b += d * d;
+    }
+    let ok_a = len_a > min_lag + 2 && en_a >= 1e-8;
+    let ok_b = len_b > min_lag + 2 && en_b >= 1e-8;
+    if !ok_a && !ok_b {
+        return ((0.65 * fps, 0.0), (0.65 * fps, 0.0));
+    }
+
+    fft_buf.clear();
+    fft_buf.resize(N_FFT, Complex::new(0.0, 0.0));
+    let common = len_a.min(len_b);
+    for i in 0..common {
+        fft_buf[i] = Complex::new(seg_a[i] - mean_a, seg_b[i] - mean_b);
+    }
+    for i in common..len_a {
+        fft_buf[i].re = seg_a[i] - mean_a;
+    }
+    for i in common..len_b {
+        fft_buf[i].im = seg_b[i] - mean_b;
+    }
+
+    let plan = ac_fft_1024();
+    if fft_scratch.len() < plan.scratch_len {
+        fft_scratch.resize(plan.scratch_len, Complex::new(0.0, 0.0));
+    }
+    plan.fwd.process_with_scratch(fft_buf, fft_scratch);
+
+    // Unpack |X[k]|^2 + i*|Y[k]|^2 (both real & even -> IFFT real part is ac_a, imag part is ac_b!).
+    let z0 = fft_buf[0];
+    fft_buf[0] = Complex::new(z0.re * z0.re, z0.im * z0.im);
+    let zn = fft_buf[N_FFT / 2];
+    fft_buf[N_FFT / 2] = Complex::new(zn.re * zn.re, zn.im * zn.im);
+    for k in 1..N_FFT / 2 {
+        let a = fft_buf[k];
+        let b = fft_buf[N_FFT - k];
+        let xa_re = 0.5 * (a.re + b.re);
+        let xa_im = 0.5 * (a.im - b.im);
+        let xb_re = 0.5 * (a.im + b.im);
+        let xb_im = 0.5 * (b.re - a.re);
+        let p = Complex::new(xa_re * xa_re + xa_im * xa_im, xb_re * xb_re + xb_im * xb_im);
+        fft_buf[k] = p;
+        fft_buf[N_FFT - k] = p;
+    }
+
+    plan.inv.process_with_scratch(fft_buf, fft_scratch);
+
+    let res_a = if ok_a {
+        extract_tau_margin_from_ac(len_a, min_lag, max_lag, fps, fft_buf[0].re, N_FFT, |l| fft_buf[l].re)
+    } else {
+        (0.65 * fps, 0.0)
+    };
+    let res_b = if ok_b {
+        extract_tau_margin_from_ac(len_b, min_lag, max_lag, fps, fft_buf[0].im, N_FFT, |l| fft_buf[l].im)
+    } else {
+        (0.65 * fps, 0.0)
+    };
+    (res_a, res_b)
+}
+
 /// Context-Aware Semi-Markov (CASM) decoder (30-300 BPM) with deterministic fallback guards.
 ///
 /// Returns `(beats_sec, downbeats_sec)`.
@@ -356,12 +498,30 @@ pub fn casm_decode(
     if n_frames < 10 {
         return (Vec::new(), Vec::new());
     }
+    let beat_prob: Vec<f64> = beat_logits.iter().map(|&x| sigmoid_f64(f64::from(x))).collect();
+    let db_prob: Vec<f64> = downbeat_logits.iter().map(|&x| sigmoid_f64(f64::from(x))).collect();
+    casm_decode_with_probs(beat_logits, downbeat_logits, &beat_prob, &db_prob, cfg)
+}
 
-    // 1. Direct minimal peak-picking reference (for deterministic fallback guards)
-    let (direct_beats, direct_downbeats) = minimal_peak_pick(beat_logits, downbeat_logits, cfg.fps);
+/// Internal variant of [`casm_decode`] reusing precomputed `beat_prob` and `db_prob` arrays.
+pub(crate) fn casm_decode_with_probs(
+    beat_logits: &[f32],
+    downbeat_logits: &[f32],
+    beat_prob: &[f64],
+    db_prob: &[f64],
+    cfg: &CasmConfig,
+) -> (Vec<f64>, Vec<f64>) {
+    let n_frames = beat_logits.len();
+    if n_frames < 10 {
+        return (Vec::new(), Vec::new());
+    }
+
+    // 1. Candidate max-pool computed once and shared with minimal peak-picking fallback reference.
+    let b_max = max_pool1d_7(beat_logits);
+    let (direct_beats, direct_downbeats) =
+        minimal_peak_pick_with_bmax(beat_logits, &b_max, downbeat_logits, cfg.fps);
 
     // 2. Candidate beat peaks (local max in +-3 frames / +-60 ms above candidate threshold)
-    let b_max = max_pool1d_7(beat_logits);
     let raw_cands: Vec<usize> = (0..n_frames)
         .filter(|&i| beat_logits[i] == b_max[i] && beat_logits[i] > cfg.min_cand_logit)
         .collect();
@@ -389,7 +549,6 @@ pub fn casm_decode(
     }
 
     // 3. Local 8-second normalized autocorrelation on beat probabilities for tau_i and margin c_i
-    let beat_prob: Vec<f64> = beat_logits.iter().map(|&x| sigmoid_f64(f64::from(x))).collect();
     let min_lag = ((cfg.fps * 60.0 / cfg.max_bpm).round() as usize).max(2);
     let max_lag = (cfg.fps * 60.0 / cfg.min_bpm).round() as usize;
     let half_win = (4.0 * cfg.fps).round() as usize;
@@ -399,12 +558,37 @@ pub fn casm_decode(
     let mut fft_buf: Vec<Complex<f64>> = Vec::with_capacity(1024);
     let mut fft_scratch: Vec<Complex<f64>> = Vec::with_capacity(1024);
 
-    for idx in 0..n_c {
-        let cf = cand_frames[idx] as usize;
-        let s = cf.saturating_sub(half_win);
-        let e = (cf + half_win).min(n_frames);
+    let mut idx = 0usize;
+    while idx < n_c {
+        let cf_a = cand_frames[idx] as usize;
+        let sa = cf_a.saturating_sub(half_win);
+        let ea = (cf_a + half_win).min(n_frames);
+        let len_a = ea - sa;
+        if idx + 1 < n_c && len_a <= 512 && (2 * len_a - 1).next_power_of_two() == 1024 {
+            let cf_b = cand_frames[idx + 1] as usize;
+            let sb = cf_b.saturating_sub(half_win);
+            let eb = (cf_b + half_win).min(n_frames);
+            let len_b = eb - sb;
+            if len_b <= 512 && (2 * len_b - 1).next_power_of_two() == 1024 {
+                let ((ta, ma), (tb, mb)) = local_autocorr_pair_1024(
+                    &beat_prob[sa..ea],
+                    &beat_prob[sb..eb],
+                    min_lag,
+                    max_lag,
+                    cfg.fps,
+                    &mut fft_buf,
+                    &mut fft_scratch,
+                );
+                taus[idx] = ta;
+                margins[idx] = ma;
+                taus[idx + 1] = tb;
+                margins[idx + 1] = mb;
+                idx += 2;
+                continue;
+            }
+        }
         let (tau, mar) = local_autocorr_tau_margin(
-            &beat_prob[s..e],
+            &beat_prob[sa..ea],
             min_lag,
             max_lag,
             cfg.fps,
@@ -413,6 +597,7 @@ pub fn casm_decode(
         );
         taus[idx] = tau;
         margins[idx] = mar;
+        idx += 1;
     }
 
     // Median-filter margins over 5 candidates
@@ -505,7 +690,6 @@ pub fn casm_decode(
         return (beats_out, direct_downbeats);
     }
 
-    let db_prob: Vec<f64> = downbeat_logits.iter().map(|&x| sigmoid_f64(f64::from(x))).collect();
     let eps = 1e-6f64;
     let mut log_db = vec![0.0f64; n_b];
     let mut log_ndb = vec![0.0f64; n_b];

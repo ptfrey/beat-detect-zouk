@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use symphonia::core::audio::{Audio, GenericAudioBufferRef};
+use symphonia::core::audio::conv::FromSample;
+use symphonia::core::audio::sample::Sample;
+use symphonia::core::audio::{Audio, AudioBuffer, GenericAudioBufferRef};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::FormatOptions;
@@ -172,6 +174,120 @@ pub fn decode_file(path: &Path) -> Result<TrackAudio, String> {
     Ok(TrackAudio { samples, sample_rate })
 }
 
+/// Stream planar samples from a `symphonia` `AudioBuffer<S>` directly into `mono_22k` in a single
+/// pass without intermediate interleaved or per-packet mono allocations, bit-identical to
+/// `mel::decimate(&decode_file(path)?.samples, sample_rate)`.
+#[inline]
+fn ingest_planar<S>(
+    buf: &AudioBuffer<S>,
+    rate: u32,
+    mono_22k: &mut Vec<f32>,
+    pending_44k: &mut Option<f32>,
+    total_frames: &mut u64,
+    next_out_n: &mut u64,
+) where
+    S: Sample,
+    f32: FromSample<S>,
+{
+    let channels = buf.spec().channels().count().max(1);
+    if channels == 1 {
+        let Some(p0) = buf.plane(0) else { return };
+        let frames = p0.len();
+        if frames == 0 {
+            return;
+        }
+        match rate {
+            ANALYSIS_SAMPLE_RATE => {
+                mono_22k.reserve(frames);
+                for &s in p0 {
+                    mono_22k.push(f32::from_sample(s));
+                }
+            }
+            44_100 => {
+                let mut idx = 0usize;
+                if let Some(prev) = pending_44k.take() {
+                    mono_22k.push(0.5 * (prev + f32::from_sample(p0[0])));
+                    idx = 1;
+                }
+                let rem = &p0[idx..];
+                let (pairs, tail) = rem.as_chunks::<2>();
+                mono_22k.reserve(pairs.len());
+                for &[a, b] in pairs {
+                    mono_22k.push(0.5 * (f32::from_sample(a) + f32::from_sample(b)));
+                }
+                if let Some(&last) = tail.first() {
+                    *pending_44k = Some(f32::from_sample(last));
+                }
+            }
+            other_rate => {
+                let base = *total_frames;
+                let end = base + frames as u64;
+                let rate_u64 = u64::from(other_rate);
+                let target_u64 = u64::from(ANALYSIS_SAMPLE_RATE);
+                loop {
+                    let src = *next_out_n * rate_u64 / target_u64;
+                    if src >= end {
+                        break;
+                    }
+                    mono_22k.push(f32::from_sample(p0[(src - base) as usize]));
+                    *next_out_n += 1;
+                }
+            }
+        }
+        *total_frames += frames as u64;
+    } else if let (Some(l), Some(r)) = (buf.plane(0), buf.plane(1)) {
+        let frames = l.len().min(r.len());
+        if frames == 0 {
+            return;
+        }
+        let l = &l[..frames];
+        let r = &r[..frames];
+        match rate {
+            ANALYSIS_SAMPLE_RATE => {
+                mono_22k.reserve(frames);
+                for (&a, &b) in l.iter().zip(r.iter()) {
+                    mono_22k.push(0.5 * (f32::from_sample(a) + f32::from_sample(b)));
+                }
+            }
+            44_100 => {
+                let mut idx = 0usize;
+                if let Some(prev) = pending_44k.take() {
+                    let m0 = 0.5 * (f32::from_sample(l[0]) + f32::from_sample(r[0]));
+                    mono_22k.push(0.5 * (prev + m0));
+                    idx = 1;
+                }
+                let (lp, lt) = l[idx..].as_chunks::<2>();
+                let (rp, rt) = r[idx..].as_chunks::<2>();
+                mono_22k.reserve(lp.len());
+                for (&[l0, l1], &[r0, r1]) in lp.iter().zip(rp.iter()) {
+                    let m0 = 0.5 * (f32::from_sample(l0) + f32::from_sample(r0));
+                    let m1 = 0.5 * (f32::from_sample(l1) + f32::from_sample(r1));
+                    mono_22k.push(0.5 * (m0 + m1));
+                }
+                if let (Some(&ll), Some(&rl)) = (lt.first(), rt.first()) {
+                    *pending_44k = Some(0.5 * (f32::from_sample(ll) + f32::from_sample(rl)));
+                }
+            }
+            other_rate => {
+                let base = *total_frames;
+                let end = base + frames as u64;
+                let rate_u64 = u64::from(other_rate);
+                let target_u64 = u64::from(ANALYSIS_SAMPLE_RATE);
+                loop {
+                    let src = *next_out_n * rate_u64 / target_u64;
+                    if src >= end {
+                        break;
+                    }
+                    let i = (src - base) as usize;
+                    mono_22k.push(0.5 * (f32::from_sample(l[i]) + f32::from_sample(r[i])));
+                    *next_out_n += 1;
+                }
+            }
+        }
+        *total_frames += frames as u64;
+    }
+}
+
 /// Decode any audio file supported by `symphonia` directly into mono `f32` samples at 22 050 Hz,
 /// bit-identical to `mel::decimate(&decode_file(path)?.samples, sample_rate)`.
 pub fn decode_for_analysis(path: &Path) -> Result<AnalysisAudio, String> {
@@ -244,21 +360,48 @@ pub fn decode_for_analysis(path: &Path) -> Result<AnalysisAudio, String> {
                     continue;
                 }
 
-                // Extract per-packet mono samples using zero-copy planar F32 fast path when possible.
-                let mono_slice: &[f32] = match audio_buf {
-                    GenericAudioBufferRef::F32(buf) => {
-                        let channels = buf.spec().channels().count().max(1);
-                        if channels == 1 {
-                            buf.plane(0).unwrap_or(&[])
-                        } else if let (Some(l), Some(r)) = (buf.plane(0), buf.plane(1)) {
-                            pkt_mono.clear();
-                            pkt_mono.extend(l.iter().zip(r.iter()).map(|(&a, &b)| 0.5 * (a + b)));
-                            &pkt_mono
-                        } else {
-                            pkt_mono.clear();
-                            &pkt_mono
-                        }
-                    }
+                // Single-pass zero-copy planar fast paths covering MP3, FLAC, WAV, AAC, Vorbis, ALAC.
+                match audio_buf {
+                    GenericAudioBufferRef::F32(buf) => ingest_planar(
+                        buf,
+                        rate,
+                        &mut mono_22k,
+                        &mut pending_44k,
+                        &mut total_frames,
+                        &mut next_out_n,
+                    ),
+                    GenericAudioBufferRef::S16(buf) => ingest_planar(
+                        buf,
+                        rate,
+                        &mut mono_22k,
+                        &mut pending_44k,
+                        &mut total_frames,
+                        &mut next_out_n,
+                    ),
+                    GenericAudioBufferRef::S24(buf) => ingest_planar(
+                        buf,
+                        rate,
+                        &mut mono_22k,
+                        &mut pending_44k,
+                        &mut total_frames,
+                        &mut next_out_n,
+                    ),
+                    GenericAudioBufferRef::S32(buf) => ingest_planar(
+                        buf,
+                        rate,
+                        &mut mono_22k,
+                        &mut pending_44k,
+                        &mut total_frames,
+                        &mut next_out_n,
+                    ),
+                    GenericAudioBufferRef::F64(buf) => ingest_planar(
+                        buf,
+                        rate,
+                        &mut mono_22k,
+                        &mut pending_44k,
+                        &mut total_frames,
+                        &mut next_out_n,
+                    ),
                     other => {
                         let channels = other.spec().channels().count().max(1);
                         let needed = other.samples_interleaved();
@@ -274,46 +417,42 @@ pub fn decode_for_analysis(path: &Path) -> Result<AnalysisAudio, String> {
                                 pkt_mono.push(0.5 * (scratch[base] + scratch[base + 1]));
                             }
                         }
-                        &pkt_mono
-                    }
-                };
-
-                match rate {
-                    ANALYSIS_SAMPLE_RATE => {
-                        mono_22k.extend_from_slice(mono_slice);
-                    }
-                    44_100 => {
-                        let mut idx = 0usize;
-                        if let Some(prev) = pending_44k.take() {
-                            mono_22k.push(0.5 * (prev + mono_slice[0]));
-                            idx = 1;
-                        }
-                        let rem = &mono_slice[idx..];
-                        let (pairs, tail) = rem.as_chunks::<2>();
-                        mono_22k.reserve(pairs.len());
-                        for &[a, b] in pairs {
-                            mono_22k.push(0.5 * (a + b));
-                        }
-                        if let Some(&last) = tail.first() {
-                            pending_44k = Some(last);
-                        }
-                    }
-                    other_rate => {
-                        let base = total_frames;
-                        let end = base + mono_slice.len() as u64;
-                        let rate_u64 = u64::from(other_rate);
-                        let target_u64 = u64::from(ANALYSIS_SAMPLE_RATE);
-                        loop {
-                            let src = next_out_n * rate_u64 / target_u64;
-                            if src >= end {
-                                break;
+                        let mono_slice = pkt_mono.as_slice();
+                        match rate {
+                            ANALYSIS_SAMPLE_RATE => mono_22k.extend_from_slice(mono_slice),
+                            44_100 => {
+                                let mut idx = 0usize;
+                                if let Some(prev) = pending_44k.take() {
+                                    mono_22k.push(0.5 * (prev + mono_slice[0]));
+                                    idx = 1;
+                                }
+                                let (pairs, tail) = mono_slice[idx..].as_chunks::<2>();
+                                mono_22k.reserve(pairs.len());
+                                for &[a, b] in pairs {
+                                    mono_22k.push(0.5 * (a + b));
+                                }
+                                if let Some(&last) = tail.first() {
+                                    pending_44k = Some(last);
+                                }
                             }
-                            mono_22k.push(mono_slice[(src - base) as usize]);
-                            next_out_n += 1;
+                            other_rate => {
+                                let base = total_frames;
+                                let end = base + mono_slice.len() as u64;
+                                let rate_u64 = u64::from(other_rate);
+                                let target_u64 = u64::from(ANALYSIS_SAMPLE_RATE);
+                                loop {
+                                    let src = next_out_n * rate_u64 / target_u64;
+                                    if src >= end {
+                                        break;
+                                    }
+                                    mono_22k.push(mono_slice[(src - base) as usize]);
+                                    next_out_n += 1;
+                                }
+                            }
                         }
+                        total_frames += mono_slice.len() as u64;
                     }
                 }
-                total_frames += mono_slice.len() as u64;
             }
             Err(Error::DecodeError(_)) => continue,
             Err(Error::IoError(_)) => continue,
@@ -411,6 +550,38 @@ mod tests {
             assert_eq!(fast.mono_22k.len(), want.len(), "{rate}/{channels}");
             for (k, (&a, &b)) in fast.mono_22k.iter().zip(&want).enumerate() {
                 assert_eq!(a.to_bits(), b.to_bits(), "{rate}/{channels} sample {k}: {a} vs {b}");
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+        // Also verify 16-bit and 24-bit integer planar fast paths match decode_file + decimate bit-identically.
+        for bits in [16u16, 24u16] {
+            let path = temp_path(&format!("ana_int{bits}"));
+            let spec = WavSpec {
+                channels: 2,
+                sample_rate: 44_100,
+                bits_per_sample: bits,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let max_v = ((1i64 << (bits - 1)) - 1) as f64;
+            let mut w = WavWriter::create(&path, spec).unwrap();
+            for i in 0..4099usize {
+                let l = ((i as f64 * 0.13).sin() * 0.6 * max_v) as i32;
+                let r = ((i as f64 * 0.29).cos() * 0.4 * max_v) as i32;
+                if bits == 16 {
+                    w.write_sample(l as i16).unwrap();
+                    w.write_sample(r as i16).unwrap();
+                } else {
+                    w.write_sample(l).unwrap();
+                    w.write_sample(r).unwrap();
+                }
+            }
+            w.finalize().unwrap();
+            let full = decode_file(&path).unwrap();
+            let want = mel::decimate(&full.samples, full.sample_rate);
+            let fast = decode_for_analysis(&path).unwrap();
+            assert_eq!(fast.mono_22k.len(), want.len(), "int{bits}");
+            for (k, (&a, &b)) in fast.mono_22k.iter().zip(&want).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "int{bits} sample {k}: {a} vs {b}");
             }
             let _ = std::fs::remove_file(&path);
         }

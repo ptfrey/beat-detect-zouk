@@ -110,11 +110,14 @@ fn mel_filters() -> Vec<f32> {
 /// all spectrogram calls.
 struct SpectPlan {
     window: [f32; N_FFT],
+    /// Hann window pre-scaled by `0.5` for paired 2-in-1 real FFT frames (eliminates per-bin `0.5 *`).
+    window_half: [f32; N_FFT],
     fft: Arc<dyn Fft<f32>>,
     scratch_len: usize,
     filter_first: [usize; N_MELS],
     filter_ranges: [(usize, usize); N_MELS],
-    filter_weights: Vec<f32>,
+    /// Sparse triangular mel weights pre-scaled by `LOG_MULTIPLIER` (1000.0).
+    filter_weights_scaled: Vec<f32>,
 }
 
 fn spect_plan() -> &'static SpectPlan {
@@ -122,22 +125,31 @@ fn spect_plan() -> &'static SpectPlan {
     PLAN.get_or_init(|| {
         // Periodic Hann window, scaled by 1 / sqrt(N_FFT) (matches torchaudio normalized="frame_length").
         let scale = 1.0 / (N_FFT as f64).sqrt();
-        let window = std::array::from_fn(|n| {
+        let window: [f32; N_FFT] = std::array::from_fn(|n| {
             ((0.5 - 0.5 * (2.0 * PI * n as f64 / N_FFT as f64).cos()) * scale) as f32
         });
+        let window_half = std::array::from_fn(|n| 0.5 * window[n]);
         let fft = FftPlanner::<f32>::new().plan_fft_forward(N_FFT);
         let scratch_len = fft.get_inplace_scratch_len();
         let sparse = sparse_filters();
         let mut filter_first = [0usize; N_MELS];
         let mut filter_ranges = [(0usize, 0usize); N_MELS];
-        let mut filter_weights = Vec::with_capacity(N_BINS * 2);
+        let mut filter_weights_scaled = Vec::with_capacity(N_BINS * 2);
         for (m, (first, weights)) in sparse.into_iter().enumerate() {
-            let start = filter_weights.len();
-            filter_weights.extend_from_slice(&weights);
+            let start = filter_weights_scaled.len();
+            filter_weights_scaled.extend(weights.into_iter().map(|w| w * LOG_MULTIPLIER));
             filter_first[m] = first;
-            filter_ranges[m] = (start, filter_weights.len());
+            filter_ranges[m] = (start, filter_weights_scaled.len());
         }
-        SpectPlan { window, fft, scratch_len, filter_first, filter_ranges, filter_weights }
+        SpectPlan {
+            window,
+            window_half,
+            fft,
+            scratch_len,
+            filter_first,
+            filter_ranges,
+            filter_weights_scaled,
+        }
     })
 }
 
@@ -161,7 +173,8 @@ fn reflect_sample(audio: &[f32], i: isize) -> f32 {
 
 #[inline]
 fn apply_mel_row(plan: &SpectPlan, mag: &[f32; N_BINS], row: &mut [f32]) {
-    let weights_all = &plan.filter_weights;
+    let weights_all = &plan.filter_weights_scaled;
+    let row = &mut row[..N_MELS];
     for m in 0..N_MELS {
         let first = plan.filter_first[m];
         let (ws, we) = plan.filter_ranges[m];
@@ -171,14 +184,15 @@ fn apply_mel_row(plan: &SpectPlan, mag: &[f32; N_BINS], row: &mut [f32]) {
         for (&wi, &xi) in w.iter().zip(x.iter()) {
             energy += wi * xi;
         }
-        row[m] = (LOG_MULTIPLIER * energy).ln_1p();
+        row[m] = energy.ln_1p();
     }
 }
 
 /// Log-mel spectrogram of mono `audio` at 22 050 Hz.
 ///
 /// Packs two real STFT frames per complex FFT (`z = x + i*y`) to halve FFT work, uses direct slice
-/// indexing on interior frames, and caches the FFT plan, Hann window, and flat sparse filterbank.
+/// indexing on interior frames, and caches the FFT plan, pre-scaled Hann windows, and flat sparse
+/// filterbank.
 pub fn spectrogram(audio: &[f32]) -> Vec<f32> {
     let frames = frame_count(audio.len());
     if frames == 0 {
@@ -186,6 +200,7 @@ pub fn spectrogram(audio: &[f32]) -> Vec<f32> {
     }
     let plan = spect_plan();
     let window = &plan.window;
+    let window_half = &plan.window_half;
     let pad = N_FFT / 2;
     let len = audio.len() as isize;
 
@@ -203,12 +218,12 @@ pub fn spectrogram(audio: &[f32]) -> Vec<f32> {
             let sa = &audio[start_a as usize..start_a as usize + N_FFT];
             let sb = &audio[start_b as usize..start_b as usize + N_FFT];
             for n in 0..N_FFT {
-                let w = window[n];
+                let w = window_half[n];
                 buf[n] = Complex::new(sa[n] * w, sb[n] * w);
             }
         } else {
             for n in 0..N_FFT {
-                let w = window[n];
+                let w = window_half[n];
                 let a = if start_a >= 0 && start_a + N_FFT as isize <= len {
                     audio[start_a as usize + n]
                 } else {
@@ -225,19 +240,21 @@ pub fn spectrogram(audio: &[f32]) -> Vec<f32> {
 
         plan.fft.process_with_scratch(&mut buf, &mut scratch);
 
-        mag_a[0] = buf[0].re.abs();
-        mag_b[0] = buf[0].im.abs();
-        mag_a[N_FFT / 2] = buf[N_FFT / 2].re.abs();
-        mag_b[N_FFT / 2] = buf[N_FFT / 2].im.abs();
-        for k in 1..N_FFT / 2 {
-            let a = buf[k];
-            let b = buf[N_FFT - k];
+        mag_a[0] = 2.0 * buf[0].re.abs();
+        mag_b[0] = 2.0 * buf[0].im.abs();
+        mag_a[N_FFT / 2] = 2.0 * buf[N_FFT / 2].re.abs();
+        mag_b[N_FFT / 2] = 2.0 * buf[N_FFT / 2].im.abs();
+        let fwd = &buf[1..N_FFT / 2];
+        let rev = &buf[N_FFT / 2 + 1..N_FFT];
+        let ma = &mut mag_a[1..N_FFT / 2];
+        let mb = &mut mag_b[1..N_FFT / 2];
+        for ((&a, &b), (da, db)) in fwd.iter().zip(rev.iter().rev()).zip(ma.iter_mut().zip(mb.iter_mut())) {
             let xa_re = a.re + b.re;
             let xa_im = a.im - b.im;
             let xb_re = a.im + b.im;
             let xb_im = b.re - a.re;
-            mag_a[k] = 0.5 * (xa_re * xa_re + xa_im * xa_im).sqrt();
-            mag_b[k] = 0.5 * (xb_re * xb_re + xb_im * xb_im).sqrt();
+            *da = (xa_re * xa_re + xa_im * xa_im).sqrt();
+            *db = (xb_re * xb_re + xb_im * xb_im).sqrt();
         }
 
         apply_mel_row(plan, &mag_a, &mut out[f * N_MELS..(f + 1) * N_MELS]);

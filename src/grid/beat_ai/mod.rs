@@ -91,13 +91,26 @@ pub fn analyze_prepared(
     if logits.beat.is_empty() || !logits.beat.iter().any(|&x| x > 0.0) {
         return Analysis::default();
     }
+    let beat_prob: Vec<f64> = logits
+        .beat
+        .iter()
+        .map(|&x| casm::sigmoid_f64(f64::from(x)))
+        .collect();
+    let db_prob: Vec<f64> = logits
+        .downbeat
+        .iter()
+        .map(|&x| casm::sigmoid_f64(f64::from(x)))
+        .collect();
     let casm_cfg = CasmConfig { fps: cfg.fps, ..CasmConfig::default() };
-    let (beats, downbeats) = casm::casm_decode(&logits.beat, &logits.downbeat, &casm_cfg);
-    let (output, diag, confidence) = beatgrid::fit_beatgrid(
+    let (beats, downbeats) =
+        casm::casm_decode_with_probs(&logits.beat, &logits.downbeat, &beat_prob, &db_prob, &casm_cfg);
+    let (output, diag, confidence) = beatgrid::fit_beatgrid_with_probs(
         &beats,
         &downbeats,
         &logits.beat,
         &logits.downbeat,
+        &beat_prob,
+        &db_prob,
         audio_22k,
         (!spect.is_empty()).then_some(spect),
         cfg,

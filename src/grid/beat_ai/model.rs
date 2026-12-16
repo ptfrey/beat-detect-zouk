@@ -6,9 +6,9 @@
 //! supplies whatever frames are still missing.
 
 use super::mel::N_MELS;
-use super::onnx_fuse;
+use super::onnx_fuse::{self, FuseTarget};
 use ort::session::Session;
-use ort::session::builder::GraphOptimizationLevel;
+use ort::session::builder::{GraphOptimizationLevel, PrepackedWeights};
 use ort::value::TensorRef;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -18,7 +18,7 @@ pub const WINDOW: usize = 1500;
 /// Frames dropped at each window edge.
 pub const BORDER: usize = 6;
 /// New frames per full window.
-const STEP: usize = WINDOW - 2 * BORDER;
+pub const STEP: usize = WINDOW - 2 * BORDER;
 /// File name of the default model (Beat This! Zouk v3 full).
 pub const MODEL_FILE: &str = "beat_this_zouk_v3_full.onnx";
 /// Fallback model filenames checked when the default file is absent.
@@ -62,40 +62,59 @@ pub fn cpu_forced_by_env() -> bool {
     std::env::var_os("BEAT_DETECT_CPU").is_some() || std::env::var_os("RUSTDJ_BEAT_CPU").is_some()
 }
 
+/// True when the environment disables DirectML FP16 and forces FP32.
+pub fn fp32_forced_by_env() -> bool {
+    std::env::var_os("BEAT_DETECT_FP32").is_some()
+}
+
 /// A loaded network session.
 pub struct BeatModel {
     session: Session,
     backend: &'static str,
+    batch_size: usize,
     window_buf: Vec<f32>,
 }
 
-/// Optional pre-fused ONNX bytes shared across multiple worker sessions so the file is read and
-/// fused lazily at most once per run.
+/// Lazily loaded & cached raw/optimized ONNX bytes shared across worker sessions so the file is
+/// read and rewritten at most once per run.
 pub struct PreparedModelBytes {
     path: PathBuf,
-    fused: OnceLock<Option<Vec<u8>>>,
+    raw: OnceLock<Option<Vec<u8>>>,
+    cpu_fused: OnceLock<Option<Vec<u8>>>,
 }
 
 impl PreparedModelBytes {
-    /// Prepare a handle for `path`. In-memory SDPA -> MultiHeadAttention fusion runs lazily on
-    /// backends that benefit from it (DirectML and CPU), so macOS CoreML never pays the read/copy cost.
+    /// Prepare a handle for `path`. File read and backend-specific graph rewrites run lazily only
+    /// on backends that need them, so macOS CoreML never pays the read/copy cost.
     pub fn from_path(path: &Path) -> Self {
-        Self { path: path.to_path_buf(), fused: OnceLock::new() }
+        Self {
+            path: path.to_path_buf(),
+            raw: OnceLock::new(),
+            cpu_fused: OnceLock::new(),
+        }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    fn fused(&self) -> Option<&[u8]> {
-        self.fused
+    fn raw(&self) -> Option<&[u8]> {
+        self.raw.get_or_init(|| std::fs::read(&self.path).ok()).as_deref()
+    }
+
+    fn cpu_fused(&self) -> Option<&[u8]> {
+        self.cpu_fused
             .get_or_init(|| {
-                std::fs::read(&self.path)
-                    .ok()
-                    .and_then(|raw| onnx_fuse::fuse_sdpa_to_mha(&raw))
-                    .map(|(bytes, _)| bytes)
+                self.raw()
+                    .and_then(|raw| onnx_fuse::optimize_for_target(raw, FuseTarget::Cpu))
             })
             .as_deref()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn directml_optimized(&self, fp16: bool, batch_size: usize) -> Option<Vec<u8>> {
+        self.raw()
+            .and_then(|raw| onnx_fuse::optimize_for_target(raw, FuseTarget::DirectMl { fp16, batch_size }))
     }
 }
 
@@ -119,6 +138,53 @@ fn commit_maybe_fused(
     }
 }
 
+/// Describe a single window to extract from a spectrogram and where to write its valid outputs.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowSpec {
+    /// Start frame in the spectrogram (may be negative for leading zero padding).
+    pub start: isize,
+    /// First valid output frame inside the 1500-frame network output.
+    pub out_offset: usize,
+    /// Destination frame index in the track's `Logits`.
+    pub dst_offset: usize,
+    /// Number of valid frames to copy.
+    pub count: usize,
+}
+
+/// Compute the exact sequence of window specs matching `beat_this.inference.split_piece`
+/// (`avoid_short_end=True`, `overlap_mode="keep_first"`).
+pub fn plan_windows(frames: usize) -> Vec<WindowSpec> {
+    if frames == 0 {
+        return Vec::new();
+    }
+    let mut specs = Vec::with_capacity(frames.div_ceil(STEP));
+    let mut done = 0usize;
+    while done + STEP <= frames {
+        specs.push(WindowSpec {
+            start: done as isize - BORDER as isize,
+            out_offset: BORDER,
+            dst_offset: done,
+            count: STEP,
+        });
+        done += STEP;
+    }
+    if done < frames {
+        let start = if done == 0 {
+            -(BORDER as isize)
+        } else {
+            frames as isize - (WINDOW - BORDER) as isize
+        };
+        let r0 = (done as isize - start) as usize;
+        specs.push(WindowSpec {
+            start,
+            out_offset: r0,
+            dst_offset: done,
+            count: frames - done,
+        });
+    }
+    specs
+}
+
 impl BeatModel {
     /// Load with hardware acceleration when available (DirectML on Windows, CoreML on macOS),
     /// unless `BEAT_DETECT_CPU` / `RUSTDJ_BEAT_CPU` is set.
@@ -129,6 +195,11 @@ impl BeatModel {
     /// Name of the active execution backend (`"DirectML"`, `"CoreML"`, or `"CPU"`).
     pub fn backend(&self) -> &'static str {
         self.backend
+    }
+
+    /// Static batch size of the loaded session (`1` on CPU/CoreML/single-track, up to `4` on batched DirectML).
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
     }
 
     /// Load on CPU, or with the platform's native hardware execution provider when `gpu` is true.
@@ -144,22 +215,44 @@ impl BeatModel {
         gpu: bool,
         intra_threads: usize,
     ) -> Result<BeatModel, String> {
+        Self::load_prepared_with_options(prepared, gpu, intra_threads, 1, true, None)
+    }
+
+    /// Load a session with full tuning control (static batch size for DirectML, spin-wait policy
+    /// and shared `PrepackedWeights` for multi-session CPU execution).
+    pub fn load_prepared_with_options(
+        prepared: &PreparedModelBytes,
+        gpu: bool,
+        intra_threads: usize,
+        batch_size: usize,
+        allow_spinning: bool,
+        prepacked: Option<&PrepackedWeights>,
+    ) -> Result<BeatModel, String> {
         let path = &prepared.path;
         let env = environment()?;
         let threads = intra_threads.max(1);
         let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
 
         let build_cpu = || -> Result<BeatModel, String> {
-            let fused = prepared.fused();
+            let fused = prepared.cpu_fused();
             let make_builder = || -> Result<ort::session::builder::SessionBuilder, String> {
-                Session::builder(env)
+                let mut b = Session::builder(env)
                     .map_err(|e| fail(&e))?
                     .with_optimization_level(GraphOptimizationLevel::All)
                     .map_err(|e| fail(&e))?
                     .with_intra_threads(threads)
                     .map_err(|e| fail(&e))?
                     .with_inter_threads(1)
-                    .map_err(|e| fail(&e))
+                    .map_err(|e| fail(&e))?;
+                if !allow_spinning {
+                    b = b
+                        .with_config_entry("session.intra_op.allow_spinning", "0")
+                        .map_err(|e| fail(&e))?;
+                }
+                if let Some(pw) = prepacked {
+                    b = b.with_prepacked_weights(pw).map_err(|e| fail(&e))?;
+                }
+                Ok(b)
             };
             let session = if fused.is_some() {
                 match commit_maybe_fused(make_builder()?, path, fused) {
@@ -169,7 +262,12 @@ impl BeatModel {
             } else {
                 make_builder()?.commit_from_file(path).map_err(|e| fail(&e))?
             };
-            Ok(BeatModel { session, backend: "CPU", window_buf: Vec::new() })
+            Ok(BeatModel {
+                session,
+                backend: "CPU",
+                batch_size: 1,
+                window_buf: Vec::new(),
+            })
         };
 
         if !gpu {
@@ -178,13 +276,17 @@ impl BeatModel {
 
         #[cfg(target_os = "windows")]
         {
-            let fused = prepared.fused();
+            let want_fp16 = !fp32_forced_by_env();
+            let req_batch = batch_size.max(1);
             let make_dml = || -> Result<ort::session::builder::SessionBuilder, String> {
                 Session::builder(env)
                     .map_err(|e| fail(&e))?
                     .with_optimization_level(GraphOptimizationLevel::All)
                     .map_err(|e| fail(&e))?
-                    .with_intra_threads(threads)
+                    // Entire optimized graph fuses into 1 DmlFusedNode; 1 CPU thread avoids pool overhead.
+                    .with_intra_threads(1)
+                    .map_err(|e| fail(&e))?
+                    .with_inter_threads(1)
                     .map_err(|e| fail(&e))?
                     // DirectML needs memory patterns off and sequential execution.
                     .with_memory_pattern(false)
@@ -198,18 +300,48 @@ impl BeatModel {
                         .build()])
                     .map_err(|e| fail(&e))
             };
-            let dml_res = if fused.is_some() {
-                match commit_maybe_fused(make_dml()?, path, fused) {
-                    Ok(s) => Ok(s),
-                    Err(_) => make_dml()?.commit_from_file(path),
+
+            // Try fastest valid configuration first, cascading gracefully on legacy GPU drivers.
+            let mut candidates: Vec<(bool, usize)> = Vec::new();
+            if want_fp16 {
+                if req_batch > 1 {
+                    candidates.push((true, req_batch));
                 }
-            } else {
-                make_dml()?.commit_from_file(path)
-            };
-            match dml_res {
-                Ok(session) => Ok(BeatModel { session, backend: "DirectML", window_buf: Vec::new() }),
+                candidates.push((true, 1));
+            }
+            if req_batch > 1 && !want_fp16 {
+                candidates.push((false, req_batch));
+            }
+            candidates.push((false, 1));
+
+            let mut last_err: Option<String> = None;
+            for (fp16, bs) in candidates {
+                if let Some(bytes) = prepared.directml_optimized(fp16, bs) {
+                    match make_dml()?.commit_from_memory(&bytes) {
+                        Ok(session) => {
+                            return Ok(BeatModel {
+                                session,
+                                backend: "DirectML",
+                                batch_size: bs,
+                                window_buf: Vec::new(),
+                            });
+                        }
+                        Err(e) => last_err = Some(e.to_string()),
+                    }
+                }
+            }
+
+            // Final DirectML fallback: load unmodified file directly.
+            match make_dml()?.commit_from_file(path) {
+                Ok(session) => Ok(BeatModel {
+                    session,
+                    backend: "DirectML",
+                    batch_size: 1,
+                    window_buf: Vec::new(),
+                }),
                 Err(e) => {
-                    eprintln!("beat-detect: DirectML init failed ({e}), falling back to CPU");
+                    let msg = last_err.unwrap_or_else(|| e.to_string());
+                    eprintln!("beat-detect: DirectML init failed ({msg}), falling back to CPU");
                     build_cpu()
                 }
             }
@@ -217,6 +349,7 @@ impl BeatModel {
 
         #[cfg(target_os = "macos")]
         {
+            let _ = batch_size;
             // Keep standard ONNX ops for CoreML (do not inject com.microsoft contrib ops).
             let cache_dir = std::env::temp_dir().join("beat-detect-coreml-cache");
             let _ = std::fs::create_dir_all(&cache_dir);
@@ -233,7 +366,12 @@ impl BeatModel {
                 .and_then(|b| b.with_execution_providers([ep.build()]))
                 .and_then(|mut b| b.commit_from_file(path));
             if let Ok(session) = tuned {
-                return Ok(BeatModel { session, backend: "CoreML", window_buf: Vec::new() });
+                return Ok(BeatModel {
+                    session,
+                    backend: "CoreML",
+                    batch_size: 1,
+                    window_buf: Vec::new(),
+                });
             }
             let fallback = Session::builder(env)
                 .map_err(|e| fail(&e))?
@@ -245,7 +383,12 @@ impl BeatModel {
                 .map_err(|e| fail(&e))?
                 .commit_from_file(path);
             match fallback {
-                Ok(session) => Ok(BeatModel { session, backend: "CoreML", window_buf: Vec::new() }),
+                Ok(session) => Ok(BeatModel {
+                    session,
+                    backend: "CoreML",
+                    batch_size: 1,
+                    window_buf: Vec::new(),
+                }),
                 Err(e) => {
                     eprintln!("beat-detect: CoreML init failed ({e}), falling back to CPU");
                     build_cpu()
@@ -255,8 +398,51 @@ impl BeatModel {
 
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
+            let _ = batch_size;
             build_cpu()
         }
+    }
+
+    /// Run one full static batch (`batch_size * WINDOW * N_MELS` floats) and invoke `on_output`
+    /// with the flat `(beat, downbeat)` slices (`batch_size * WINDOW` floats each) without extra copies.
+    pub fn run_batch_with<F>(&mut self, batch_input: &[f32], mut on_output: F) -> Result<(), String>
+    where
+        F: FnMut(&[f32], &[f32]),
+    {
+        let bs = self.batch_size;
+        let expected_in = bs * WINDOW * N_MELS;
+        if batch_input.len() != expected_in {
+            return Err(format!(
+                "batch input length {} != expected {}",
+                batch_input.len(),
+                expected_in
+            ));
+        }
+        let input = TensorRef::from_array_view(([bs, WINDOW, N_MELS], batch_input))
+            .map_err(|e| e.to_string())?;
+        let outputs = self
+            .session
+            .run(ort::inputs!["spect" => input])
+            .map_err(|e| e.to_string())?;
+        let beat = outputs["beat"]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| e.to_string())?
+            .1;
+        let downbeat = outputs["downbeat"]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| e.to_string())?
+            .1;
+        let expected_out = bs * WINDOW;
+        if beat.len() != expected_out || downbeat.len() != expected_out {
+            return Err(format!(
+                "unexpected output length {} / {} (expected {})",
+                beat.len(),
+                downbeat.len(),
+                expected_out
+            ));
+        }
+        on_output(beat, downbeat);
+        Ok(())
     }
 
     /// Logits for every frame of `spect` (`frames * N_MELS` values), reusing the window buffer and
@@ -267,55 +453,61 @@ impl BeatModel {
         if frames == 0 {
             return Ok(out);
         }
-        let window_buf = &mut self.window_buf;
-        let session = &mut self.session;
-
-        let mut done = 0usize;
-        while done + STEP <= frames {
-            fill_window(spect, frames, done as isize - BORDER as isize, window_buf);
-            let input = TensorRef::from_array_view(([1usize, WINDOW, N_MELS], window_buf.as_slice()))
-                .map_err(|e| e.to_string())?;
-            let outputs = session.run(ort::inputs!["spect" => input]).map_err(|e| e.to_string())?;
-            let beat = outputs["beat"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?.1;
-            let downbeat = outputs["downbeat"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?.1;
-            if beat.len() != WINDOW || downbeat.len() != WINDOW {
-                return Err(format!("unexpected output length {} / {}", beat.len(), downbeat.len()));
-            }
-            out.beat[done..done + STEP].copy_from_slice(&beat[BORDER..BORDER + STEP]);
-            out.downbeat[done..done + STEP].copy_from_slice(&downbeat[BORDER..BORDER + STEP]);
-            done += STEP;
+        let specs = plan_windows(frames);
+        let bs = self.batch_size;
+        let stride = WINDOW * N_MELS;
+        let total = bs * stride;
+        if self.window_buf.len() != total {
+            self.window_buf.resize(total, 0.0);
         }
-        if done < frames {
-            // Exact match to beat_this.inference.split_piece(avoid_short_end=True, overlap_mode="keep_first")
-            let start = if done == 0 {
-                -(BORDER as isize)
-            } else {
-                frames as isize - (WINDOW - BORDER) as isize
-            };
-            fill_window(spect, frames, start, window_buf);
-            let input = TensorRef::from_array_view(([1usize, WINDOW, N_MELS], window_buf.as_slice()))
+
+        for chunk in specs.chunks(bs) {
+            for (slot, spec) in chunk.iter().enumerate() {
+                fill_window_into(
+                    spect,
+                    frames,
+                    spec.start,
+                    &mut self.window_buf[slot * stride..(slot + 1) * stride],
+                );
+            }
+            // Zero any unused trailing slots in the final partial batch
+            for slot in chunk.len()..bs {
+                self.window_buf[slot * stride..(slot + 1) * stride].fill(0.0);
+            }
+            let input = TensorRef::from_array_view(([bs, WINDOW, N_MELS], self.window_buf.as_slice()))
                 .map_err(|e| e.to_string())?;
-            let outputs = session.run(ort::inputs!["spect" => input]).map_err(|e| e.to_string())?;
-            let beat = outputs["beat"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?.1;
-            let downbeat = outputs["downbeat"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?.1;
-            if beat.len() != WINDOW || downbeat.len() != WINDOW {
+            let outputs = self
+                .session
+                .run(ort::inputs!["spect" => input])
+                .map_err(|e| e.to_string())?;
+            let beat = outputs["beat"]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| e.to_string())?
+                .1;
+            let downbeat = outputs["downbeat"]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| e.to_string())?
+                .1;
+            let expected_out = bs * WINDOW;
+            if beat.len() != expected_out || downbeat.len() != expected_out {
                 return Err(format!("unexpected output length {} / {}", beat.len(), downbeat.len()));
             }
-            let r0 = (done as isize - start) as usize;
-            let count = frames - done;
-            out.beat[done..frames].copy_from_slice(&beat[r0..r0 + count]);
-            out.downbeat[done..frames].copy_from_slice(&downbeat[r0..r0 + count]);
+            for (slot, spec) in chunk.iter().enumerate() {
+                let base = slot * WINDOW + spec.out_offset;
+                out.beat[spec.dst_offset..spec.dst_offset + spec.count]
+                    .copy_from_slice(&beat[base..base + spec.count]);
+                out.downbeat[spec.dst_offset..spec.dst_offset + spec.count]
+                    .copy_from_slice(&downbeat[base..base + spec.count]);
+            }
         }
         Ok(out)
     }
 }
 
+/// Fill a single `WINDOW * N_MELS` slice from `spect` starting at `start` (zero-padding edges).
 #[inline]
-fn fill_window(spect: &[f32], frames: usize, start: isize, window: &mut Vec<f32>) {
-    let total = WINDOW * N_MELS;
-    if window.len() != total {
-        window.resize(total, 0.0);
-    }
+pub fn fill_window_into(spect: &[f32], frames: usize, start: isize, window: &mut [f32]) {
+    debug_assert_eq!(window.len(), WINDOW * N_MELS);
     let valid_r_start = (-start).max(0) as usize;
     let valid_r_end = ((frames as isize - start).clamp(0, WINDOW as isize)) as usize;
     if valid_r_start > 0 {
@@ -342,40 +534,14 @@ pub fn run_windows(
     if frames == 0 {
         return Ok(out);
     }
-    let fill = |start: isize, window: &mut Vec<f32>| {
-        window.clear();
-        window.resize(WINDOW * N_MELS, 0.0);
-        for r in 0..WINDOW {
-            let f = start + r as isize;
-            if f >= 0 && (f as usize) < frames {
-                let f = f as usize;
-                window[r * N_MELS..(r + 1) * N_MELS]
-                    .copy_from_slice(&spect[f * N_MELS..(f + 1) * N_MELS]);
-            }
-        }
-    };
-    let mut window = Vec::new();
-    let mut done = 0usize;
-    while done + STEP <= frames {
-        fill(done as isize - BORDER as isize, &mut window);
+    let mut window = vec![0.0f32; WINDOW * N_MELS];
+    for spec in plan_windows(frames) {
+        fill_window_into(spect, frames, spec.start, &mut window);
         let (beat, downbeat) = infer(&window)?;
-        out.beat[done..done + STEP].copy_from_slice(&beat[BORDER..BORDER + STEP]);
-        out.downbeat[done..done + STEP].copy_from_slice(&downbeat[BORDER..BORDER + STEP]);
-        done += STEP;
-    }
-    if done < frames {
-        let start = if done == 0 {
-            -(BORDER as isize)
-        } else {
-            frames as isize - (WINDOW - BORDER) as isize
-        };
-        fill(start, &mut window);
-        let (beat, downbeat) = infer(&window)?;
-        for f in done..frames {
-            let r = (f as isize - start) as usize;
-            out.beat[f] = beat[r];
-            out.downbeat[f] = downbeat[r];
-        }
+        out.beat[spec.dst_offset..spec.dst_offset + spec.count]
+            .copy_from_slice(&beat[spec.out_offset..spec.out_offset + spec.count]);
+        out.downbeat[spec.dst_offset..spec.dst_offset + spec.count]
+            .copy_from_slice(&downbeat[spec.out_offset..spec.out_offset + spec.count]);
     }
     Ok(out)
 }
